@@ -1,8 +1,18 @@
-name: Deploy AgentGuard website
+name: Legacy AgentGuard website recovery
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Legacy host to recover
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - production
+
+permissions: {}
 
 # Prevent simultaneous deploys — queue if one is already running
 concurrency:
@@ -13,21 +23,38 @@ jobs:
   # ── Deploy to dev.cairo.sh (GCP dev server 130.211.233.141) ──────────────
   deploy-dev:
     name: Deploy → dev.cairo.sh/AgentGuard
+    # Keep legacy SSH disabled during AWS qualification unless the repository owner enables recovery.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      vars.CAIRO_LEGACY_RECOVERY_ENABLED == 'true' &&
+      (inputs.target == 'dev' ||
+        (inputs.target == 'production' && vars.CAIRO_LEGACY_PRODUCTION_RECOVERY_ENABLED == 'true'))
     runs-on: ubuntu-latest
+    environment: cairo-legacy-recovery-dev
     steps:
       - name: Deploy to dev server via SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_COMMIT: ${{ github.sha }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: DEPLOY_COMMIT
           script: |
             set -e
             export NVM_DIR="$HOME/.nvm"
             . "$NVM_DIR/nvm.sh"
 
             cd /var/www/html/ivtspl/cairo-agent-guard
-            git pull origin main
+            test "$(git branch --show-current)" = main
+            git diff --quiet HEAD --
+            git fetch origin refs/heads/main
+            test "$(git rev-parse FETCH_HEAD)" = "$DEPLOY_COMMIT"
+            git merge --ff-only "$DEPLOY_COMMIT"
+            test "$(git rev-parse HEAD)" = "$DEPLOY_COMMIT"
 
             cd website
             npm install --legacy-peer-deps --silent
@@ -49,20 +76,36 @@ jobs:
     name: Deploy → cairo.sh/AgentGuard
     runs-on: ubuntu-latest
     needs: deploy-dev
+    environment: cairo-legacy-recovery-production
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      vars.CAIRO_LEGACY_RECOVERY_ENABLED == 'true' &&
+      vars.CAIRO_LEGACY_PRODUCTION_RECOVERY_ENABLED == 'true' &&
+      inputs.target == 'production'
     steps:
       - name: Deploy to prod server via SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_COMMIT: ${{ github.sha }}
         with:
           host: ${{ secrets.PROD_DEPLOY_HOST }}
           username: ${{ secrets.PROD_DEPLOY_USER }}
           key: ${{ secrets.PROD_DEPLOY_SSH_KEY }}
+          envs: DEPLOY_COMMIT
           script: |
             set -e
             export NVM_DIR="$HOME/.nvm"
             . "$NVM_DIR/nvm.sh"
 
             cd /var/www/html/cairo/cairo-agent-guard
-            git pull origin main
+            test "$(git branch --show-current)" = main
+            git diff --quiet HEAD --
+            git fetch origin refs/heads/main
+            test "$(git rev-parse FETCH_HEAD)" = "$DEPLOY_COMMIT"
+            git merge --ff-only "$DEPLOY_COMMIT"
+            test "$(git rev-parse HEAD)" = "$DEPLOY_COMMIT"
 
             cd website
             npm install --legacy-peer-deps --silent
