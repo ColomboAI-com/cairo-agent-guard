@@ -44,9 +44,14 @@ jobs:
           archive="$output/cairo-node-image.tar"
           docker image save --platform linux/amd64 --output "$archive" "$CAIRO_RUNTIME_MANIFEST"
           tar -xOf "$archive" index.json | jq -e --arg digest "$CAIRO_RUNTIME_MANIFEST" \
-            'any(.manifests[]; .digest == $digest and .platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null
+            'any(.manifests[]; .digest == $digest)' >/dev/null
           manifest="blobs/sha256/${CAIRO_RUNTIME_MANIFEST#sha256:}"
           test "sha256:$(tar -xOf "$archive" "$manifest" | sha256sum | cut -d ' ' -f 1)" = "$CAIRO_RUNTIME_MANIFEST"
+          config_digest="$(tar -xOf "$archive" "$manifest" | jq -er '.config.digest')"
+          [[ "$config_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          config="blobs/sha256/${config_digest#sha256:}"
+          test "sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d ' ' -f 1)" = "$config_digest"
+          tar -xOf "$archive" "$config" | jq -e '.os == "linux" and .architecture == "amd64"' >/dev/null
           jq -n --arg revision "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD:website)" \
             --arg digest "$CAIRO_RUNTIME_MANIFEST" --arg archive "$(sha256sum "$archive" | cut -d ' ' -f 1)" \
             '{sourceCommit:$revision,websiteTree:$tree,platform:"linux/amd64",platformManifestDigest:$digest,archiveSha256:$archive}' \
