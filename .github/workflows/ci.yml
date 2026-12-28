@@ -46,3 +46,18 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - name: Verify the built Agent Guard launch page
+        shell: bash
+        run: |
+          node node_modules/vinext/dist/cli.js start --hostname 127.0.0.1 --port 4000 > "$RUNNER_TEMP/agentguard.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl --silent --fail --output /dev/null http://127.0.0.1:4000/AgentGuard; then
+              node scripts/check-launch-page.mjs http://127.0.0.1:4000/AgentGuard
+              exit
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/agentguard.log"
+          exit 1
