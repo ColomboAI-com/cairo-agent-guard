@@ -62,6 +62,8 @@ jobs:
           done
           cat "$RUNNER_TEMP/agentguard.log"
           exit 1
+      - name: Verify Node certification intake on disposable PostgreSQL
+        run: node scripts/check-certification-postgres.mjs
       - name: Verify certification intake on the built Worker and local D1
         shell: bash
         env:

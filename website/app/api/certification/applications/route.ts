@@ -1,5 +1,4 @@
-import { getDb } from "../../../../db";
-import { certificationApplications } from "../../../../db/schema";
+import { getCertificationStorage } from "../../../../db";
 
 const TARGETS = new Set([
   "AI Agent",
@@ -16,8 +15,8 @@ function clean(value: unknown, maxLength: number): string {
 }
 
 export async function POST(request: Request) {
-  const db = getDb();
-  if (!db) {
+  const storage = getCertificationStorage();
+  if (!storage) {
     return Response.json({ error: "Certification applications are unavailable on this site." }, { status: 503 });
   }
 
@@ -51,7 +50,7 @@ export async function POST(request: Request) {
     }
 
     const applicationId = `cert_${crypto.randomUUID()}`;
-    await db.insert(certificationApplications).values({
+    await storage.save({
       id: applicationId,
       organization,
       email,
