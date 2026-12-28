@@ -21,5 +21,6 @@ Keep review and retention under a separately authorized role. Store the writer c
 | `CAIRO_CERTIFICATION_DB_USER` | Dedicated writer login |
 | `CAIRO_CERTIFICATION_DB_PASSWORD` | Injected writer password |
 | `CAIRO_CERTIFICATION_DB_CA_FILE` | Path to the mounted database CA bundle |
+| `CAIRO_CERTIFICATION_DB_CA_PEM` | Alternative to the file. Inject the approved CA bundle as PEM |
 
-Restart the service when rotating its credential or CA bundle. Node verifies the certificate chain and endpoint name. The Worker build uses its existing D1 binding. Deploy the website only after confirming private networking, database TLS enforcement, tested recovery, a named intake and retention operator, and an approved production hostname.
+Supply exactly one CA source. Restart the service when rotating its credential or CA bundle. Node verifies the certificate chain and endpoint name. The Worker build uses its existing D1 binding. Deploy the website only after confirming private networking, database TLS enforcement, tested recovery, a named intake and retention operator, and an approved production hostname.
