@@ -11,10 +11,12 @@ function configuration() {
   const user = env.CAIRO_CERTIFICATION_DB_USER?.trim();
   const password = env.CAIRO_CERTIFICATION_DB_PASSWORD;
   const caFile = env.CAIRO_CERTIFICATION_DB_CA_FILE?.trim();
+  const caPem = env.CAIRO_CERTIFICATION_DB_CA_PEM?.trim();
   const port = Number(env.CAIRO_CERTIFICATION_DB_PORT ?? "5432");
-  if (!host || !/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(host) || !database || !user || !password || !caFile
+  if (!host || !/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(host) || !database || !user || !password
+      || Boolean(caFile) === Boolean(caPem)
       || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return { host, port, database, user, password, caFile };
+  return { host, port, database, user, password, caFile, caPem };
 }
 
 let pool: Pool | undefined;
@@ -25,11 +27,11 @@ export function getNodeCertificationStorage(): CertificationStorage | null {
   return {
     async save(application) {
       if (!pool) {
-        const { caFile, ...connection } = config;
+        const { caFile, caPem, ...connection } = config;
         pool = new Pool({
           ...connection,
           ssl: {
-            ca: readFileSync(caFile, "utf8"),
+            ca: caFile ? readFileSync(caFile, "utf8") : caPem,
             rejectUnauthorized: true,
             minVersion: "TLSv1.2",
             checkServerIdentity: (_server, certificate) => checkServerIdentity(connection.host, certificate),

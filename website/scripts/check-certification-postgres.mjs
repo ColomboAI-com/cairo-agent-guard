@@ -90,7 +90,8 @@ async function checkSite(settings, expectedStatus, formExpected) {
     };
     const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
     docker(["run", "--rm", "-d", "--name", web, "--network", "container:" + name,
-      "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp",
+      "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "--cpus", "0.25", "--memory", "512m",
       "--mount", fixtures + ",readonly", ...envArgs, image]);
     try {
       const probe = `
@@ -196,12 +197,18 @@ GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${ta
   };
   await checkSite({ ...settings, CAIRO_CERTIFICATION_POSTGRES_ENABLED: "false" }, 503, false);
   await checkSite({ ...settings, CAIRO_CERTIFICATION_DB_CA_FILE: "" }, 503, false);
+  const trustedPem = await readFile(caFile, "utf8");
+  const untrustedPem = await readFile(otherCaFile, "utf8");
+  await checkSite({ ...settings, CAIRO_CERTIFICATION_DB_CA_PEM: trustedPem }, 503, false);
   await checkSite({ ...settings, CAIRO_CERTIFICATION_DB_CA_FILE: otherCaFile }, 500, true);
-  await checkSite({ ...settings, CAIRO_CERTIFICATION_DB_HOST: "localhost" }, 500, true);
-  const id = await checkSite(settings, 201, true);
-  assert.deepEqual(JSON.parse(psql(`SELECT row_to_json(w) FROM (
+  const ecs = { ...settings, CAIRO_CERTIFICATION_DB_CA_FILE: "", CAIRO_CERTIFICATION_DB_CA_PEM: trustedPem };
+  await checkSite({ ...ecs, CAIRO_CERTIFICATION_DB_CA_PEM: untrustedPem }, 500, true);
+  await checkSite({ ...ecs, CAIRO_CERTIFICATION_DB_HOST: "localhost" }, 500, true);
+  const ids = [await checkSite(settings, 201, true), await checkSite(ecs, 201, true)].sort();
+  const records = JSON.parse(psql(`SELECT json_agg(w ORDER BY w.id) FROM (
     SELECT id, organization, email, target, requested_level AS level, summary, status FROM ${table}
-  ) w;`)), { id, ...sample, status: "received" });
+  ) w;`));
+  assert.deepEqual(records, ids.map(id => ({ id, ...sample, status: "received" })));
 
   const writer = new pg.Client({
     host: "127.0.0.1", port: Number(settings.CAIRO_CERTIFICATION_DB_PORT), database: "postgres", user: role,
@@ -221,8 +228,8 @@ GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${ta
   } finally {
     await writer.end();
   }
-  assert.equal(psql(`SELECT count(*) FROM ${table};`), "1");
-  console.log(`Node PostgreSQL intake passed${image ? " in " + image : ""}: opt-in, trusted TLS, wrong CA and hostname denial, one durable row, insert-only authority.`);
+  assert.equal(psql(`SELECT count(*) FROM ${table};`), "2");
+  console.log(`Node PostgreSQL intake passed${image ? " in " + image : ""}: opt-in, file and injected PEM TLS, wrong CA and hostname denial, one durable row per CA mode, insert-only authority.`);
 } finally {
   try {
     if (postgresStarted) docker(["stop", "--time", "5", name]);

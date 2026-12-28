@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'website/**'
+      - 'deployment/ecs/**'
       - '.github/workflows/node-container.yml'
   workflow_dispatch:
 
@@ -22,6 +23,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: website/package-lock.json
+      - name: Verify offline ECS staging plan
+        run: node --test deployment/ecs/render-staging.test.mjs
       - name: Build the exact source as a Linux AMD64 image
         shell: bash
         run: |
