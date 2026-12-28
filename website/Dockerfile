@@ -16,10 +16,9 @@ FROM toolchain AS runtime-libraries
 # Keep package metadata and licenses alongside the native runtime libraries.
 RUN --network=none --mount=from=node-runtime,target=/retained \
     cd /retained && mkdir /selected && \
-    cp -a --parents usr/lib/*/libgcc_s.so.1 usr/lib/*/libgomp.so.1* usr/lib/*/libstdc++.so.6* \
-      usr/share/doc/gcc-14-base usr/share/doc/libgcc-s1 usr/share/doc/libgomp1 usr/share/doc/libstdc++6 \
-      var/lib/dpkg/status.d/gcc-14-base* var/lib/dpkg/status.d/libgcc-s1* \
-      var/lib/dpkg/status.d/libgomp1* var/lib/dpkg/status.d/libstdc++6* /selected
+    cp -a --parents usr/lib/*/libgcc_s.so.1 usr/lib/*/libstdc++.so.6* \
+      usr/share/doc/gcc-14-base usr/share/doc/libgcc-s1 usr/share/doc/libstdc++6 \
+      var/lib/dpkg/status.d/gcc-14-base* var/lib/dpkg/status.d/libgcc-s1* var/lib/dpkg/status.d/libstdc++6* /selected
 
 # Use the base CA bundle and Node's bundled OpenSSL.
 FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
