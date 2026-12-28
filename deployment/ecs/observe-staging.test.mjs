@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { observeStagingBindings } from "./observe-staging.mjs";
+
+const account = "111122223333";
+const region = "us-east-1";
+const vpcId = "vpc-0123456789abcdef0";
+const subnetId = "subnet-0123456789abcdef0";
+const groupId = "sg-0123456789abcdef0";
+const repository = "cairo/agent-guard";
+const manifestMediaType = "application/vnd.oci.image.manifest.v1+json";
+const imageManifest = JSON.stringify({ mediaType: manifestMediaType, schemaVersion: 2, layers: [] });
+const digest = "sha256:" + createHash("sha256").update(imageManifest).digest("hex");
+const receipt = { platform: "linux/amd64", sourceCommit: "a".repeat(40), websiteTree: "b".repeat(40),
+  archiveSha256: "c".repeat(64), platformManifestDigest: digest };
+const bindings = { account, region, subnets: [subnetId], securityGroups: [groupId],
+  image: `${account}.dkr.ecr.${region}.amazonaws.com/${repository}@${digest}`,
+  clusterArn: `arn:aws:ecs:${region}:${account}:cluster/cairo-fixture`,
+  executionRoleArn: `arn:aws:iam::${account}:role/staging/CairoExecutionFixture`,
+  logGroup: "/ecs/cairo-staging-fixture",
+};
+const database = { host: "cairo-fixture.example.us-east-1.rds.amazonaws.com", name: "cairo_staging",
+  user: "cairo_writer",
+  passwordSecretArn: `arn:aws:secretsmanager:${region}:${account}:secret:fixture-writer-1a2b3c`,
+  caPemSecretArn: `arn:aws:secretsmanager:${region}:${account}:secret:fixture-ca-4d5e6f`,
+};
+const id = "cairo-fixture";
+
+function fixture() {
+  const calls = [];
+  const replies = {
+    "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/Observer/fixture` },
+    "ecr batch-get-image": { failures: [], images: [{ registryId: account, repositoryName: repository,
+      imageId: { imageDigest: digest }, imageManifest, imageManifestMediaType: manifestMediaType }] },
+    "ecs describe-clusters": { failures: [], clusters: [{ clusterArn: bindings.clusterArn, status: "ACTIVE" }] },
+    "ec2 describe-subnets": { Subnets: [{ SubnetId: subnetId, VpcId: vpcId, OwnerId: account,
+      State: "available", MapPublicIpOnLaunch: false }] },
+    "ec2 describe-security-groups": { SecurityGroups: [{ GroupId: groupId, VpcId: vpcId, OwnerId: account }] },
+    "ec2 describe-route-tables": { RouteTables: [{ RouteTableId: "rtb-0123456789abcdef0", VpcId: vpcId, OwnerId: account,
+      Associations: [{ Main: true, AssociationState: { State: "associated" } }],
+      Routes: [{ GatewayId: "local" }, { NatGatewayId: "nat-0123456789abcdef0" }] }] },
+    "iam get-role": { Role: { Arn: bindings.executionRoleArn } },
+    "logs describe-log-groups": { logGroups: [{ logGroupName: bindings.logGroup,
+      arn: `arn:aws:logs:${region}:${account}:log-group:${bindings.logGroup}:*` }] },
+    "rds describe-db-instances": { DBInstances: [{ DBInstanceIdentifier: id, DBInstanceStatus: "available",
+      PubliclyAccessible: false, Engine: "postgres", Endpoint: { Port: 5432, Address: database.host },
+      DBSubnetGroup: { VpcId: vpcId } }] },
+  };
+  const secret = { VersionIdsToStages: { fixture: ["AWSCURRENT"] }, Description: "Never include ancillary metadata" };
+  function aws(service, operation, ...args) {
+    calls.push([service, operation, ...args]);
+    if (service === "secretsmanager" && operation === "describe-secret") {
+      assert.deepEqual(args.slice(0, 1), ["--secret-id"]);
+      assert.ok([database.passwordSecretArn, database.caPemSecretArn].includes(args[1]));
+      return { ...secret, ARN: args[1] };
+    }
+    const reply = replies[`${service} ${operation}`];
+    assert.ok(reply, "Operation was not in the read-only test contract");
+    return reply;
+  }
+  return { aws, calls, replies, secret };
+}
+
+test("reconciles exact page-only bindings and uses the private main route fallback", () => {
+  const { aws, calls } = fixture();
+  const result = observeStagingBindings(receipt, bindings, aws);
+  assert.equal(result.database, null);
+  assert.equal(result.deploymentAuthorized, false);
+  assert.deepEqual(result.routes, [{ subnetId, routeTableId: "rtb-0123456789abcdef0" }]);
+  assert.deepEqual(calls.find(call => call[0] === "ecr"), ["ecr", "batch-get-image", "--registry-id", account,
+    "--repository-name", repository, "--image-ids", `imageDigest=${digest}`]);
+  assert.deepEqual(calls.find(call => call[0] === "iam"), ["iam", "get-role", "--role-name", "CairoExecutionFixture"]);
+  assert.equal(calls.length, 8);
+});
+
+test("stops before resource reads when the caller account differs or bindings are malformed", () => {
+  const { aws, calls, replies } = fixture();
+  assert.throws(() => observeStagingBindings(receipt, { ...bindings, subnets: [subnetId, subnetId] }, aws), /subnet list/);
+  assert.equal(calls.length, 0);
+  replies["sts get-caller-identity"].Account = "912345678901";
+  assert.throws(() => observeStagingBindings(receipt, bindings, aws), /account or partition/);
+  assert.deepEqual(calls, [["sts", "get-caller-identity"]]);
+});
+
+test("rejects registry bytes or media type that do not identify the qualified platform image", () => {
+  const first = fixture();
+  first.replies["ecr batch-get-image"].images[0].imageManifest += " ";
+  assert.throws(() => observeStagingBindings(receipt, bindings, first.aws), /exact qualified platform manifest/);
+  const second = fixture();
+  second.replies["ecr batch-get-image"].images[0].imageManifestMediaType = "application/vnd.oci.image.index.v1+json";
+  assert.throws(() => observeStagingBindings(receipt, bindings, second.aws), /exact qualified platform manifest/);
+});
+
+test("honors explicit subnet routing and rejects a direct internet gateway, ambiguity, or cross-VPC groups", () => {
+  const { aws, replies } = fixture();
+  const tables = replies["ec2 describe-route-tables"].RouteTables;
+  const attached = structuredClone(tables[0]);
+  attached.RouteTableId = "rtb-1234567890abcdef0";
+  attached.Associations = [{ SubnetId: subnetId, AssociationState: { State: "associated" } }];
+  tables.push(attached);
+  tables[0].Routes.push({ GatewayId: "igw-1234567890abcdef0" });
+  assert.equal(observeStagingBindings(receipt, bindings, aws).routes[0].routeTableId, attached.RouteTableId);
+  attached.Routes.push({ GatewayId: "igw-1234567890abcdef0" });
+  assert.throws(() => observeStagingBindings(receipt, bindings, aws), /direct internet gateway/);
+  tables.push(structuredClone(attached));
+  assert.throws(() => observeStagingBindings(receipt, bindings, aws), /unique effective route table/);
+  replies["ec2 describe-security-groups"].SecurityGroups[0].VpcId = "vpc-1234567890abcdef0";
+  assert.throws(() => observeStagingBindings(receipt, bindings, aws), /security groups must be in the subnet VPC/);
+});
+
+test("only observes private database instance metadata and the two approved secret references", () => {
+  const privateBindings = { ...bindings, database };
+  const { aws, calls, replies, secret } = fixture();
+  assert.throws(() => observeStagingBindings(receipt, privateBindings, aws), /RDS instance identifier/);
+  assert.equal(calls.length, 0);
+  const result = observeStagingBindings(receipt, privateBindings, aws, id);
+  assert.deepEqual(result.database, { instanceId: id, endpoint: database.host,
+    secrets: [database.passwordSecretArn, database.caPemSecretArn] });
+  assert.deepEqual(calls.slice(-3), [
+    ["rds", "describe-db-instances", "--db-instance-identifier", id],
+    ["secretsmanager", "describe-secret", "--secret-id", database.passwordSecretArn],
+    ["secretsmanager", "describe-secret", "--secret-id", database.caPemSecretArn],
+  ]);
+  secret.VersionIdsToStages.fixture = ["AWSPREVIOUS"];
+  assert.throws(() => observeStagingBindings(receipt, privateBindings, aws, id), /one current version/);
+  replies["rds describe-db-instances"].DBInstances[0].PubliclyAccessible = true;
+  assert.throws(() => observeStagingBindings(receipt, privateBindings, aws, id), /private PostgreSQL instance/);
+});

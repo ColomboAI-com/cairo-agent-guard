@@ -20,3 +20,15 @@ Provide the following fields in the binding file:
 Omit `database` for a read-only page rehearsal. After approval of private synthetic intake, add a `database` object with `host` (the regional RDS endpoint), `name`, `user`, `passwordSecretArn`, and `caPemSecretArn`. The last two values reference separate whole-string Secrets Manager secrets in the same account and region. The CA secret contains the approved PEM bundle. The application requires an exact TLS hostname match and uses its existing insert-only writer. The container needs no AWS API permissions, so the plan omits the runtime task role. The execution role is for the ECS agent. [ECS secret injection](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html)
 
 Before authorizing a staging run, verify the ECR-published digest and its security disposition, the live VPC routes and security group rules, the exact execution role and secret permissions, and the named network, database, recovery and intake owners. Keep the task without a public IP, restrict ingress to approved staging clients, and verify the permitted database route and TLS trust. The task health check exercises the local product route. Verify synthetic intake and rollback separately when enabled. [ECS task parameters](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definition_parameters.html) · [ECS health checks](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/healthcheck.html)
+
+## Read-only staging observation
+
+After renewing the approved AWS CLI v2 observer profile, use the same approved binding file and independently checked image receipt to read back the resources:
+
+```powershell
+node deployment/ecs/observe-staging.mjs mc1-release-infra-observer qualification-receipt.json staging-bindings.json
+```
+
+For private intake, append the reviewed RDS PostgreSQL instance identifier. The supplied host must be that instance's endpoint on port 5432. The observer checks an available, nonpublic PostgreSQL instance in the task VPC and uses only `DescribeSecret` for the two secret references.
+
+The resulting timestamped receipt includes both input file hashes, the exact ECR platform manifest digest, the active cluster, the selected subnet route tables and the observed binding identifiers. It checks public IPv4 assignment and direct internet gateway routes for the selected subnets. Security group and ACL rules, database and DNS connectivity, secret contents, role permissions, ingress, artifact approval and deployment authorization require separate evidence. Use the approved read-only role and repeat the observation before a staging run. The observer never requests a secret value or modifies a resource. [ECR manifest lookup](https://docs.aws.amazon.com/cli/latest/reference/ecr/batch-get-image.html) · [Secrets Manager metadata](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/describe-secret.html)
