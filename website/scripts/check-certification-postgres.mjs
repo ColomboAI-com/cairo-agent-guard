@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -12,16 +12,21 @@ import pg from "pg";
 
 const postgres = "postgres@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f";
 const args = process.argv.slice(2);
-assert.ok(args.length === 0 || (args.length === 2 && args[0] === "--image" && /^sha256:[a-f0-9]{64}$/.test(args[1])),
-  "Pass an exact image digest to qualify the container");
+const digestPattern = /^sha256:[a-f0-9]{64}$/;
+assert.ok(args.length === 0 ||
+  ((args.length === 2 || args.length === 4) && args[0] === "--image" && digestPattern.test(args[1]) &&
+    (args.length === 2 || (args[2] === "--rollback-image" && digestPattern.test(args[3])))),
+  "Pass --image <exact digest> and optionally --rollback-image <exact digest>");
 const image = args[1];
+const rollbackImage = args[3] ?? image;
 const suffix = randomBytes(6).toString("hex");
-const name = "cairo-cert-pg-" + suffix;
+let name = "cairo-cert-pg-" + suffix;
 const volume = "cairo-cert-tls-" + suffix;
 const fixtures = `type=volume,source=${volume},target=/certs`;
 const local = await mkdtemp(join(tmpdir(), "cairo-cert-pg-"));
 const caFile = join(local, "ca.pem");
 const otherCaFile = join(local, "other.pem");
+const backupFile = join(local, "certification.dump");
 const adminPassword = randomBytes(16).toString("hex");
 const writerPassword = randomBytes(16).toString("hex");
 const role = "cairo_certification_writer";
@@ -32,7 +37,8 @@ const sample = {
   summary: "Synthetic architecture description for isolated PostgreSQL certification testing.",
 };
 const docker = (args, input) => execFileSync("docker", args, { input, encoding: "utf8", timeout: 100_000, windowsHide: true }).trim();
-const psql = input => docker(["exec", "-i", name, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-At", "-U", "postgres", "-d", "postgres"], input);
+const psql = input => docker(["exec", "-i", "--env", "PGOPTIONS=-c timezone=UTC", name,
+  "psql", "-X", "-v", "ON_ERROR_STOP=1", "-At", "-U", "postgres", "-d", "postgres"], input);
 let volumeCreated = false;
 let postgresStarted = false;
 
@@ -78,9 +84,9 @@ function verifyApplicationTls(result) {
     WHERE a.application_name='cairo-certification' AND a.usename='${role}' AND s.ssl;`), /^TLSv1\.[23]$/);
 }
 
-async function checkSite(settings, expectedStatus, formExpected) {
+async function checkSite(settings, expectedStatus, formExpected, runtime = image) {
   let result;
-  if (image) {
+  if (runtime) {
     const web = "cairo-cert-web-" + randomBytes(6).toString("hex");
     const env = {
       ...settings,
@@ -92,7 +98,7 @@ async function checkSite(settings, expectedStatus, formExpected) {
     docker(["run", "--rm", "-d", "--name", web, "--network", "container:" + name,
       "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--cpus", "0.25", "--memory", "512m",
-      "--mount", fixtures + ",readonly", ...envArgs, image]);
+      "--mount", fixtures + ",readonly", ...envArgs, runtime]);
     try {
       const probe = `
         import assert from "node:assert/strict";
@@ -138,6 +144,107 @@ async function checkSite(settings, expectedStatus, formExpected) {
   return body.application_id;
 }
 
+
+async function startDatabase(password) {
+  docker(["run", "--rm", "-d", "--name", name, "--publish", "127.0.0.1::5432",
+    "--tmpfs", "/var/lib/postgresql/data", "--mount", fixtures + ",readonly", "--env", `POSTGRES_PASSWORD=${adminPassword}`,
+    "--env", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256",
+    postgres, "-c", "ssl=on", "-c", "ssl_cert_file=/certs/server.pem", "-c", "ssl_key_file=/certs/server.key"]);
+  postgresStarted = true;
+  const binding = docker(["port", name, "5432/tcp"]);
+  assert.match(binding, /^127\.0\.0\.1:\d+$/);
+  for (let i = 0; i < 30; i++) {
+    try { docker(["exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]); break; }
+    catch (error) { if (i === 29) throw error; await sleep(250); }
+  }
+  psql(await readFile(new URL("../postgres/0001_certification_applications.sql", import.meta.url), "utf8"));
+  psql(`
+CREATE ROLE ${role} LOGIN PASSWORD '${password}';
+GRANT USAGE ON SCHEMA cairo_certification TO ${role};
+GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${table} TO ${role};
+`);
+  return binding;
+}
+
+async function verifyWriterDenied(settings) {
+  const writer = new pg.Client({
+    host: "127.0.0.1", port: Number(settings.CAIRO_CERTIFICATION_DB_PORT), database: "postgres", user: role,
+    password: settings.CAIRO_CERTIFICATION_DB_PASSWORD, ssl: {
+      ca: await readFile(caFile, "utf8"), rejectUnauthorized: true,
+      checkServerIdentity: (_server, certificate) => checkServerIdentity("127.0.0.1", certificate),
+    },
+  });
+  try {
+    await writer.connect();
+    for (const statement of [
+      `SELECT * FROM ${table}`, `UPDATE ${table} SET summary='changed'`,
+      `DELETE FROM ${table}`, `TRUNCATE ${table}`, `ALTER TABLE ${table} ADD COLUMN denied text`,
+    ]) {
+      await assert.rejects(writer.query(statement), { code: "42501" });
+    }
+  } finally {
+    await writer.end();
+  }
+}
+
+function completeRecords() {
+  return psql("SELECT COALESCE(jsonb_agg(to_jsonb(w) ORDER BY id), '[]'::jsonb) FROM " + table + " w;");
+}
+
+async function verifyRecovery(settings) {
+  assert.equal(psql("SELECT count(*) FROM pg_stat_activity WHERE usename = '" + role + "';"), "0",
+    "The source fixture must have no active or idle writer sessions before the snapshot");
+  const original = completeRecords();
+  assert.equal(JSON.parse(original).length, 2);
+  const sourceWalLsn = psql("SELECT pg_current_wal_lsn();");
+  docker(["exec", name, "pg_dump", "-U", "postgres", "-d", "postgres", "--format=custom",
+    "--data-only", "--table", table, "--file", "/tmp/certification.dump"]);
+  docker(["cp", name + ":/tmp/certification.dump", backupFile]);
+  const backupDigest = createHash("sha256").update(await readFile(backupFile)).digest("hex");
+  docker(["stop", "--time", "5", name]);
+  postgresStarted = false;
+
+  name += "-restore";
+  const password = randomBytes(16).toString("hex");
+  const binding = await startDatabase(password);
+  assert.equal(completeRecords(), "[]");
+  docker(["cp", backupFile, name + ":/tmp/certification.dump"]);
+  docker(["exec", name, "pg_restore", "-U", "postgres", "-d", "postgres", "--single-transaction",
+    "--exit-on-error", "--no-owner", "--no-privileges", "/tmp/certification.dump"]);
+  assert.equal(completeRecords(), original);
+
+  const restored = {
+    ...settings,
+    CAIRO_CERTIFICATION_DB_PORT: binding.split(":")[1],
+    CAIRO_CERTIFICATION_DB_PASSWORD: password,
+  };
+  const disabled = { ...restored };
+  delete disabled.CAIRO_CERTIFICATION_POSTGRES_ENABLED;
+  await checkSite(disabled, 503, false, rollbackImage);
+  assert.equal(completeRecords(), original);
+  await checkSite({ ...restored, CAIRO_CERTIFICATION_DB_PASSWORD: settings.CAIRO_CERTIFICATION_DB_PASSWORD },
+    500, true, rollbackImage);
+  assert.equal(completeRecords(), original);
+  const resumedId = await checkSite(restored, 201, true, rollbackImage);
+  await verifyWriterDenied(restored);
+
+  const recovered = JSON.parse(completeRecords());
+  const expected = JSON.parse(original);
+  assert.deepEqual(recovered.filter(record => record.id !== resumedId), expected);
+  assert.equal(recovered.length, expected.length + 1);
+  const resumed = recovered.find(record => record.id === resumedId);
+  assert.deepEqual({
+    id: resumed.id, organization: resumed.organization, email: resumed.email, target: resumed.target,
+    level: resumed.requested_level, summary: resumed.summary, status: resumed.status,
+  }, { id: resumedId, ...sample, status: "received" });
+  console.log(JSON.stringify({
+    candidateImage: image, rollbackImage, backupSha256: backupDigest, sourceWalLsn,
+    recoveredRecords: expected.length, newRecords: recovered.length - expected.length,
+    exactOriginalRecords: true, intakeDefaultOff: true, formerWriterPasswordDenied: true,
+    insertOnlyAfterRestore: true, rollbackUsesVerifiedTls: true, scope: "isolated synthetic rehearsal",
+  }));
+}
+
 try {
   if (image) {
     assert.equal(docker(["image", "inspect", image, "--format", "{{.Os}}/{{.Architecture}}"]), "linux/amd64");
@@ -173,22 +280,7 @@ chmod 0600 server.key ca.key other.key
     await writeFile(path, docker(["run", "--rm", "--network", "none", "--mount", fixtures + ",readonly",
       "--entrypoint", "cat", postgres, "/certs/" + pem]) + "\n");
   }
-  docker(["run", "--rm", "-d", "--name", name, "--publish", "127.0.0.1::5432",
-    "--tmpfs", "/var/lib/postgresql/data", "--mount", fixtures + ",readonly", "--env", `POSTGRES_PASSWORD=${adminPassword}`,
-    postgres, "-c", "ssl=on", "-c", "ssl_cert_file=/certs/server.pem", "-c", "ssl_key_file=/certs/server.key"]);
-  postgresStarted = true;
-  const binding = docker(["port", name, "5432/tcp"]);
-  assert.match(binding, /^127\.0\.0\.1:\d+$/);
-  for (let i = 0; i < 30; i++) {
-    try { docker(["exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]); break; }
-    catch (error) { if (i === 29) throw error; await sleep(250); }
-  }
-  psql(await readFile(new URL("../postgres/0001_certification_applications.sql", import.meta.url), "utf8"));
-  psql(`
-CREATE ROLE ${role} LOGIN PASSWORD '${writerPassword}';
-GRANT USAGE ON SCHEMA cairo_certification TO ${role};
-GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${table} TO ${role};
-`);
+  const binding = await startDatabase(writerPassword);
   const settings = {
     CAIRO_CERTIFICATION_POSTGRES_ENABLED: "true",
     CAIRO_CERTIFICATION_DB_HOST: "127.0.0.1", CAIRO_CERTIFICATION_DB_PORT: binding.split(":")[1],
@@ -210,25 +302,9 @@ GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${ta
   ) w;`));
   assert.deepEqual(records, ids.map(id => ({ id, ...sample, status: "received" })));
 
-  const writer = new pg.Client({
-    host: "127.0.0.1", port: Number(settings.CAIRO_CERTIFICATION_DB_PORT), database: "postgres", user: role,
-    password: writerPassword, ssl: {
-      ca: await readFile(caFile, "utf8"), rejectUnauthorized: true,
-      checkServerIdentity: (_server, certificate) => checkServerIdentity("127.0.0.1", certificate),
-    },
-  });
-  try {
-    await writer.connect();
-    for (const statement of [
-      `SELECT * FROM ${table}`, `UPDATE ${table} SET summary='changed'`,
-      `DELETE FROM ${table}`, `TRUNCATE ${table}`, `ALTER TABLE ${table} ADD COLUMN denied text`,
-    ]) {
-      await assert.rejects(writer.query(statement), { code: "42501" });
-    }
-  } finally {
-    await writer.end();
-  }
+  await verifyWriterDenied(settings);
   assert.equal(psql(`SELECT count(*) FROM ${table};`), "2");
+  if (image) await verifyRecovery(settings);
   console.log(`Node PostgreSQL intake passed${image ? " in " + image : ""}: opt-in, file and injected PEM TLS, wrong CA and hostname denial, one durable row per CA mode, insert-only authority.`);
 } finally {
   try {
