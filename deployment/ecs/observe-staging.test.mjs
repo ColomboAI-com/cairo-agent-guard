@@ -36,7 +36,7 @@ function fixture() {
     "ecs describe-clusters": { failures: [], clusters: [{ clusterArn: bindings.clusterArn, status: "ACTIVE" }] },
     "ec2 describe-subnets": { Subnets: [{ SubnetId: subnetId, VpcId: vpcId, OwnerId: account,
       State: "available", MapPublicIpOnLaunch: false }] },
-    "ec2 describe-security-groups": { SecurityGroups: [{ GroupId: groupId, VpcId: vpcId, OwnerId: account }] },
+    "ec2 describe-security-groups": { SecurityGroups: [{ GroupId: groupId, VpcId: vpcId, OwnerId: account, IpPermissions: [] }] },
     "ec2 describe-route-tables": { RouteTables: [{ RouteTableId: "rtb-0123456789abcdef0", VpcId: vpcId, OwnerId: account,
       Associations: [{ Main: true, AssociationState: { State: "associated" } }],
       Routes: [{ GatewayId: "local" }, { NatGatewayId: "nat-0123456789abcdef0" }] }] },
@@ -66,6 +66,7 @@ test("reconciles exact page-only bindings and uses the private main route fallba
   const { aws, calls } = fixture();
   const result = observeStagingBindings(receipt, bindings, aws);
   assert.equal(result.database, null);
+  assert.deepEqual(result.ingress, { protocol: "tcp", port: 3000, sourceSecurityGroups: [] });
   assert.equal(result.deploymentAuthorized, false);
   assert.deepEqual(result.routes, [{ subnetId, routeTableId: "rtb-0123456789abcdef0" }]);
   assert.deepEqual(calls.find(call => call[0] === "ecr"), ["ecr", "batch-get-image", "--registry-id", account,
@@ -107,6 +108,57 @@ test("honors explicit subnet routing and rejects a direct internet gateway, ambi
   assert.throws(() => observeStagingBindings(receipt, bindings, aws), /unique effective route table/);
   replies["ec2 describe-security-groups"].SecurityGroups[0].VpcId = "vpc-1234567890abcdef0";
   assert.throws(() => observeStagingBindings(receipt, bindings, aws), /security groups must be in the subnet VPC/);
+});
+
+test("refuses an inbound CIDR even in a subnet with a private route table", () => {
+  const { aws, replies } = fixture();
+  replies["ec2 describe-security-groups"].SecurityGroups[0].IpPermissions = [{
+    IpProtocol: "tcp", FromPort: 3000, ToPort: 3000, IpRanges: [{ CidrIp: "0.0.0.0/0" }],
+  }];
+  assert.throws(() => observeStagingBindings(receipt, bindings, aws), /exact staging TCP port/);
+});
+
+test("matches only the reviewed task ingress sources on the staging application port", () => {
+  const peerId = "sg-11111111111111111";
+  const withPeer = { ...bindings, ingressSourceSecurityGroups: [peerId] };
+  const { aws, calls, replies } = fixture();
+  const groups = replies["ec2 describe-security-groups"].SecurityGroups;
+  const [taskGroup] = groups;
+  const peerGroup = { GroupId: peerId, VpcId: vpcId, OwnerId: account };
+  const allowed = { IpProtocol: "tcp", FromPort: 3000, ToPort: 3000,
+    UserIdGroupPairs: [{ GroupId: peerId, UserId: account }] };
+  groups.push(peerGroup);
+  taskGroup.IpPermissions = [allowed];
+  assert.deepEqual(observeStagingBindings(receipt, withPeer, aws).ingress,
+    { protocol: "tcp", port: 3000, sourceSecurityGroups: [peerId] });
+  assert.deepEqual(calls.find(call => call[1] === "describe-security-groups"),
+    ["ec2", "describe-security-groups", "--group-ids", groupId, peerId]);
+
+  for (const extra of [
+    { ToPort: 3001 }, { IpProtocol: "-1" }, { IpRanges: [{ CidrIp: "10.1.0.0/24" }] },
+    { Ipv6Ranges: [{ CidrIpv6: "::/0" }] }, { PrefixListIds: [{ PrefixListId: "pl-fixture" }] },
+  ]) {
+    taskGroup.IpPermissions = [{ ...allowed, ...extra }];
+    assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /exact staging TCP port/);
+  }
+  taskGroup.IpPermissions = [{ ...allowed, UserIdGroupPairs: [{ GroupId: peerId, UserId: "000011112222" }] }];
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /outside the approved staging groups/);
+  taskGroup.IpPermissions = [{ ...allowed, UserIdGroupPairs: [{ GroupId: peerId, UserId: account, PeeringStatus: "active" }] }];
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /outside the approved staging groups/);
+  taskGroup.IpPermissions = [{ ...allowed, UserIdGroupPairs: [{ GroupId: "sg-22222222222222222", UserId: account }] }];
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /outside the approved staging groups/);
+  delete taskGroup.IpPermissions;
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /did not report task ingress rules/);
+  taskGroup.IpPermissions = [];
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /approved staging ingress source is absent/);
+  peerGroup.VpcId = "vpc-1234567890abcdef0";
+  assert.throws(() => observeStagingBindings(receipt, withPeer, aws), /groups must be in the subnet VPC/);
+
+  const noPeer = fixture();
+  noPeer.replies["ec2 describe-security-groups"].SecurityGroups[0].IpPermissions = [allowed];
+  assert.throws(() => observeStagingBindings(receipt, bindings, noPeer.aws), /outside the approved staging groups/);
+  assert.throws(() => observeStagingBindings(receipt, { ...bindings, ingressSourceSecurityGroups: [groupId] }, noPeer.aws),
+    /distinct from the task security groups/);
 });
 
 test("only observes private database instance metadata and the two approved secret references", () => {

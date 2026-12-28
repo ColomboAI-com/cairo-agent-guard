@@ -31,6 +31,28 @@ function privateRouteTables(routeTables, subnets) {
   });
 }
 
+function observeIngress(groups, taskGroupIds, approvedPeers, account, vpcId, port) {
+  const noEntries = value => value === undefined || (Array.isArray(value) && value.length === 0);
+  const seenPeers = new Set();
+  for (const group of groups.filter(group => taskGroupIds.includes(group.GroupId))) {
+    requireObserved(Array.isArray(group.IpPermissions), "AWS did not report task ingress rules.");
+    for (const rule of group.IpPermissions) {
+      requireObserved(["tcp", "6"].includes(rule?.IpProtocol) && rule.FromPort === port && rule.ToPort === port
+        && noEntries(rule.IpRanges) && noEntries(rule.Ipv6Ranges) && noEntries(rule.PrefixListIds)
+        && Array.isArray(rule.UserIdGroupPairs) && rule.UserIdGroupPairs.length > 0,
+      "Task ingress may use only approved security groups on the exact staging TCP port.");
+      for (const peer of rule.UserIdGroupPairs) {
+        requireObserved(approvedPeers.includes(peer?.GroupId) && peer.UserId === account
+          && (peer.VpcId === undefined || peer.VpcId === vpcId) && peer.VpcPeeringConnectionId === undefined && peer.PeeringStatus === undefined,
+        "Task ingress includes a source outside the approved staging groups.");
+        seenPeers.add(peer.GroupId);
+      }
+    }
+  }
+  requireObserved(approvedPeers.every(id => seenPeers.has(id)), "An approved staging ingress source is absent.");
+  return { protocol: "tcp", port, sourceSecurityGroups: approvedPeers };
+}
+
 function observeDatabase(aws, database, instanceId, vpcId) {
   const { DBInstances: instances } = aws("rds", "describe-db-instances", "--db-instance-identifier", instanceId);
   const instance = instances?.[0];
@@ -52,7 +74,7 @@ function observeDatabase(aws, database, instanceId, vpcId) {
 
 export function observeStagingBindings(receipt, bindings, aws, instanceId) {
   const plan = renderStaging(receipt, bindings);
-  const { account, region, image, clusterArn, executionRoleArn, logGroup, subnets, securityGroups, database } = bindings;
+  const { account, region, image, clusterArn, executionRoleArn, logGroup, subnets, securityGroups, ingressSourceSecurityGroups = [], database } = bindings;
   requireObserved(database ? typeof instanceId === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(instanceId)
     : instanceId === undefined, "Supply the reviewed RDS instance identifier only for private intake.");
   const identity = aws("sts", "get-caller-identity");
@@ -83,10 +105,13 @@ export function observeStagingBindings(receipt, bindings, aws, instanceId) {
   requireObserved(/^vpc-[a-f0-9]+$/.test(vpcId ?? "") && actualSubnets.every(subnet =>
     subnet.OwnerId === account && subnet.State === "available" && subnet.VpcId === vpcId
     && subnet.MapPublicIpOnLaunch === false), "The ECS subnets must be available, private and in one approved account VPC.");
-  const { SecurityGroups: groups } = aws("ec2", "describe-security-groups", "--group-ids", ...securityGroups);
-  exactResources(groups, "GroupId", securityGroups, "security groups");
+  const approvedGroups = [...securityGroups, ...ingressSourceSecurityGroups];
+  const { SecurityGroups: groups } = aws("ec2", "describe-security-groups", "--group-ids", ...approvedGroups);
+  exactResources(groups, "GroupId", approvedGroups, "security groups");
   requireObserved(groups.every(group => group.OwnerId === account && group.VpcId === vpcId),
     "The ECS security groups must be in the subnet VPC and approved account.");
+  const [{ containerPort }] = plan.taskDefinition.containerDefinitions[0].portMappings;
+  const ingress = observeIngress(groups, securityGroups, ingressSourceSecurityGroups, account, vpcId, containerPort);
   const { RouteTables: tables } = aws("ec2", "describe-route-tables", "--filters", `Name=vpc-id,Values=${vpcId}`);
   requireObserved(tables?.length && tables.every(table => table.VpcId === vpcId && table.OwnerId === account),
     "AWS did not return route tables for the staging VPC.");
@@ -103,7 +128,7 @@ export function observeStagingBindings(receipt, bindings, aws, instanceId) {
   return {
     purpose: "read-only-staging-binding-observation",
     observedAt: new Date().toISOString(), account, region, image, qualification: plan.qualification,
-    clusterArn, vpcId, routes: effectiveRoutes, securityGroups, executionRoleArn, logGroup,
+    clusterArn, vpcId, routes: effectiveRoutes, securityGroups, ingress, executionRoleArn, logGroup,
     database: database ? observeDatabase(aws, database, instanceId, vpcId) : null,
     deploymentAuthorized: false,
   };
