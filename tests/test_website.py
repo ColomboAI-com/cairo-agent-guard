@@ -22,14 +22,21 @@ def test_certification_intake_uses_durable_site_storage() -> None:
     route = Path(
         "website/app/api/certification/applications/route.ts"
     ).read_text(encoding="utf-8")
+    storage = Path("website/db/index.ts").read_text(encoding="utf-8")
     schema = Path("website/db/schema.ts").read_text(encoding="utf-8")
+    postgres = Path(
+        "website/postgres/0001_certification_applications.sql"
+    ).read_text(encoding="utf-8")
     hosting = json.loads(
         Path("website/.openai/hosting.json").read_text(encoding="utf-8")
     )
 
-    assert "certificationApplications" in route
+    assert "getCertificationStorage()" in route
+    assert "await storage.save(" in route
     assert "crypto.randomUUID" in route
+    assert "db.insert(certificationApplications)" in storage
     assert "certification_applications" in schema
+    assert "CREATE TABLE cairo_certification.certification_applications" in postgres
     assert hosting["d1"] == "DB"
     assert hosting["r2"] is None
 

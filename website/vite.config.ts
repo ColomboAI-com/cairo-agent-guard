@@ -48,6 +48,7 @@ export default defineConfig(async ({ mode }) => {
       resolve: {
         alias: {
           "cloudflare:workers": fileURLToPath(new URL("./db/node-worker-env.ts", import.meta.url)),
+          "./node-certification-disabled": fileURLToPath(new URL("./db/node-certification-postgres.ts", import.meta.url)),
         },
       },
     };
