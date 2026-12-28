@@ -6,6 +6,7 @@ const manifestPattern = /^sha256:[a-f0-9]{64}$/;
 const regionPattern = /^[a-z]{2}-[a-z]+-[0-9]+$/;
 const commitPattern = /^[a-f0-9]{40}$/;
 const family = "cairo-agent-guard-staging";
+const securityGroupPattern = /^sg-(?:[a-f0-9]{8}|[a-f0-9]{17})$/;
 
 function requireMatch(value, pattern, label) {
   if (typeof value !== "string" || !pattern.test(value)) throw new Error(`Invalid ${label}.`);
@@ -31,9 +32,9 @@ export function renderStaging(receipt, bindings) {
   const websiteTree = requireMatch(receipt.websiteTree, commitPattern, "qualification website tree");
   const archiveSha256 = requireMatch(receipt.archiveSha256, /^[a-f0-9]{64}$/, "qualification archive checksum");
 
-  const { account, region, clusterArn, executionRoleArn, logGroup, image, subnets, securityGroups, database } = object(
+  const { account, region, clusterArn, executionRoleArn, logGroup, image, subnets, securityGroups, ingressSourceSecurityGroups = [], database } = object(
     bindings,
-    ["account", "region", "clusterArn", "executionRoleArn", "logGroup", "image", "subnets", "securityGroups", "database"],
+    ["account", "region", "clusterArn", "executionRoleArn", "logGroup", "image", "subnets", "securityGroups", "ingressSourceSecurityGroups", "database"],
     "staging binding",
   );
   requireMatch(account, /^\d{12}$/, "AWS account");
@@ -50,9 +51,19 @@ export function renderStaging(receipt, bindings) {
 
   const privatePlacement = {
     subnets: placement(subnets, /^subnet-(?:[a-f0-9]{8}|[a-f0-9]{17})$/, 16, "subnet"),
-    securityGroups: placement(securityGroups, /^sg-(?:[a-f0-9]{8}|[a-f0-9]{17})$/, 5, "security group"),
+    securityGroups: placement(securityGroups, securityGroupPattern, 5, "security group"),
     assignPublicIp: "DISABLED",
   };
+  if (!Array.isArray(ingressSourceSecurityGroups)
+    || new Set(ingressSourceSecurityGroups).size !== ingressSourceSecurityGroups.length) {
+    throw new Error("Invalid staging ingress source security group list.");
+  }
+  for (const peer of ingressSourceSecurityGroups) {
+    requireMatch(peer, securityGroupPattern, "staging ingress source security group");
+    if (privatePlacement.securityGroups.includes(peer)) {
+      throw new Error("Use dedicated source groups distinct from the task security groups.");
+    }
+  }
   const environment = [{ name: "CAIRO_CERTIFICATION_POSTGRES_ENABLED", value: database ? "true" : "false" }];
   const container = {
     name: "cairo-agent-guard",
