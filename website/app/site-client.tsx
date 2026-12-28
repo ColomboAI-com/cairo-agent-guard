@@ -263,7 +263,7 @@ const requestExample = `{
   "timestamp": "2026-08-11T00:30:00Z"
 }`;
 
-export function AgentGuardSite() {
+export function AgentGuardSite({ certificationIntakeAvailable }: { certificationIntakeAvailable: boolean }) {
   const [navOpen, setNavOpen] = useState(false);
   const [activeSection, setActiveSection] = useState("top");
   const [activeDoc, setActiveDoc] = useState("overview");
@@ -396,7 +396,7 @@ export function AgentGuardSite() {
             <p className="hero-detail">Cairo Agent Guard combines Agent Identity, an open trust protocol, a non-bypassable runtime, and receiving-side Edge protection for software agents and physical AI.</p>
             <div className="hero-actions">
               <a className="button" href="#quickstart">Integrate Agent Identity</a>
-              <a className="button button-ghost" href="#certification">Apply for certification</a>
+              <a className="button button-ghost" href="#certification">{certificationIntakeAvailable ? "Apply for certification" : "View certification levels"}</a>
             </div>
             <div className="principle"><span>01</span><p><b>Intelligence is not authority.</b> Every consequential action must be explicitly authorized, narrowly bounded, observable, and revocable.</p></div>
           </div>
@@ -525,10 +525,10 @@ export function AgentGuardSite() {
           <div className="section-heading"><div><span className="kicker">AGENT GUARD CERTIFICATION</span><h2>Turn security claims into evidence.</h2></div><p>Apply measurable assurance profiles to agents, runtimes, platforms, MCP servers, and physical AI systems.</p></div>
           <div className="levels"><article><b>AGP-L1</b><span>Identity Ready</span><small>Identity · principal · revocation</small></article><article><b>AGP-L2</b><span>Capability Controlled</span><small>Mission · least authority · audit</small></article><article><b>AGP-L3</b><span>Runtime Protected</span><small>Non-bypassable enforcement</small></article><article><b>AGP-L4</b><span>High Assurance</span><small>Attestation · independent validation</small></article><article><b>AGP-P</b><span>Physical AI</span><small>PAIP · safety controller · E-stop</small></article></div>
           <div className="cert-flow"><span>Apply</span><i>→</i><span>Scope</span><i>→</i><span>Evidence</span><i>→</i><span>Conformance</span><i>→</i><span>Validation</span><i>→</i><span>Certificate</span></div>
-          <form ref={formRef} className="cert-form" onInput={saveCertificationDraft} onChange={saveCertificationDraft} onSubmit={submitCertification}>
+          {certificationIntakeAvailable ? <form ref={formRef} className="cert-form" onInput={saveCertificationDraft} onChange={saveCertificationDraft} onSubmit={submitCertification}>
             <div className="form-intro"><span className="kicker">START AN ASSESSMENT</span><h3>Apply for Agent Guard certification.</h3><p>Your submission begins scoping and evidence review. It is not itself a certificate or conformance claim.</p></div>
             <div className="form-fields"><label>Organization<input name="organization" required maxLength={160} placeholder="Acme AI" /></label><label>Work email<input name="email" type="email" required maxLength={254} placeholder="security@company.com" /></label><label>Certification target<select name="target" defaultValue="AI Agent"><option>AI Agent</option><option>Agent Runtime / Harness</option><option>Platform / API</option><option>MCP Server</option><option>Physical AI System</option></select></label><label>Requested level<select name="level" defaultValue="AGP-L1"><option>AGP-L1</option><option>AGP-L2</option><option>AGP-L3</option><option>AGP-L4</option><option>AGP-P</option></select></label><label className="honeypot" aria-hidden="true">Company website<input name="companyWebsite" tabIndex={-1} autoComplete="off" /></label><label className="full">Architecture and security boundary<textarea name="summary" required minLength={40} maxLength={4000} placeholder="Describe the system, deployment model, trust boundary, and current security controls…" /></label><div className="form-action full"><button className="button" disabled={submitting} type="submit">{submitting ? "Submitting…" : "Apply for certification"}</button><span className={formError ? "form-status error" : "form-status"} role="status" aria-live="polite">{formStatus}</span></div></div>
-          </form>
+          </form> : <p>Certification applications are unavailable on this site.</p>}
         </section>
 
         <section id="docs" className="section docs-section">
@@ -556,7 +556,7 @@ export function AgentGuardSite() {
           <div className="faq-list">{faqs.map(([question, answer], index) => <details key={question}><summary><span>{String(index + 1).padStart(2, "0")}</span>{question}<b aria-hidden="true">+</b></summary><p>{answer}</p></details>)}</div>
         </section>
 
-        <section className="finale shell"><div className="finale-logo"><CairoLogo /></div><span className="kicker">CAIRO AGENT GUARD</span><h2>Autonomous intelligence needs autonomous security.</h2><p>Build agents that can become more capable without silently becoming more powerful.</p><div className="hero-actions"><a className="button" href="#quickstart">Start integrating</a><a className="button button-ghost" href="#certification">Get certified</a></div></section>
+        <section className="finale shell"><div className="finale-logo"><CairoLogo /></div><span className="kicker">CAIRO AGENT GUARD</span><h2>Autonomous intelligence needs autonomous security.</h2><p>Build agents that can become more capable without silently becoming more powerful.</p><div className="hero-actions"><a className="button" href="#quickstart">Start integrating</a><a className="button button-ghost" href="#certification">{certificationIntakeAvailable ? "Apply for certification" : "View certification levels"}</a></div></section>
       </main>
 
       <footer><div className="shell footer-grid"><div className="brand footer-brand"><CairoLogo /><span><b>Cairo</b> Agent Guard</span></div><p>Agentic security infrastructure by ColomboAI.</p><div><a href="https://github.com/ColomboAI-com/cairo-agent-guard">GitHub</a><a href="#docs">Documentation</a><a href="#certification">Certification</a></div><div><span>Cairo.sh/AgentGuard</span><span>V0.1 Foundation</span><span>© 2026 ColomboAI Inc.</span></div></div></footer>

@@ -55,16 +55,52 @@ jobs:
           for attempt in {1..30}; do
             if curl --silent --fail --output /dev/null http://127.0.0.1:4000/AgentGuard; then
               node scripts/check-launch-page.mjs http://127.0.0.1:4000/AgentGuard
+              node scripts/check-certification-intake.mjs http://127.0.0.1:4000/AgentGuard disabled
               exit
             fi
             sleep 1
           done
           cat "$RUNNER_TEMP/agentguard.log"
           exit 1
-      - name: Build the Worker and apply its local D1 migrations
+      - name: Verify certification intake on the built Worker and local D1
+        shell: bash
         env:
           WRANGLER_SEND_METRICS: "false"
         run: |
           npm run build:worker
-          node node_modules/wrangler/bin/wrangler.js d1 migrations apply DB --local \
-            --config dist/server/wrangler.json --persist-to "$RUNNER_TEMP/agentguard-d1"
+          config=dist/server/wrangler.json
+          state="$RUNNER_TEMP/agentguard-d1"
+          url=http://127.0.0.1:4001/AgentGuard
+          wrangler=(node node_modules/wrangler/bin/wrangler.js)
+          types="$RUNNER_TEMP/agentguard-worker.d.ts"
+          "${wrangler[@]}" types "$types" --config "$config"
+          node node_modules/typescript/bin/tsc --noEmit --incremental false --types "$types"
+          check_worker() (
+            mode=$1
+            log="$RUNNER_TEMP/agentguard-$mode.log"
+            "${wrangler[@]}" dev --local --config "$config" --persist-to "$state" \
+              --ip 127.0.0.1 --port 4001 > "$log" 2>&1 &
+            worker_pid=$!
+            trap 'kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true' EXIT
+            for attempt in {1..30}; do
+              if curl --silent --fail --output /dev/null "$url"; then
+                node scripts/check-certification-intake.mjs "$url" "$mode"
+                exit
+              fi
+              sleep 1
+            done
+            cat "$log"
+            exit 1
+          )
+          check_worker unmigrated
+          "${wrangler[@]}" d1 migrations apply DB --local --config "$config" --persist-to "$state"
+          check_worker enabled
+          "${wrangler[@]}" d1 execute DB --local --config "$config" --persist-to "$state" --json \
+            --command 'SELECT COUNT(*) AS accepted FROM certification_applications' \
+            | node --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { readFileSync } from "node:fs";
+              const [result] = JSON.parse(readFileSync(0, "utf8"));
+              assert.equal(result.results[0].accepted, 1);
+              console.log("One synthetic certification application persisted.");
+            '

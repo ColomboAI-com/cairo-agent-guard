@@ -16,6 +16,11 @@ function clean(value: unknown, maxLength: number): string {
 }
 
 export async function POST(request: Request) {
+  const db = getDb();
+  if (!db) {
+    return Response.json({ error: "Certification applications are unavailable on this site." }, { status: 503 });
+  }
+
   try {
     const payload = (await request.json()) as Record<string, unknown>;
     const organization = clean(payload.organization, 160);
@@ -46,7 +51,7 @@ export async function POST(request: Request) {
     }
 
     const applicationId = `cert_${crypto.randomUUID()}`;
-    await getDb().insert(certificationApplications).values({
+    await db.insert(certificationApplications).values({
       id: applicationId,
       organization,
       email,
