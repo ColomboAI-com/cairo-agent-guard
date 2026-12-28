@@ -251,9 +251,14 @@ try {
     docker(["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--entrypoint", "/nodejs/bin/node", image, "--input-type=module", "--eval", `
         import assert from "node:assert/strict";
+        import { readdirSync } from "node:fs";
         import { createElement } from "react";
         import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
         import satori from "satori";
+        for (const directory of ["/usr/lib/x86_64-linux-gnu", "/var/lib/dpkg/status.d", "/usr/share/doc"]) {
+          assert.equal(readdirSync(directory).some(name => name.startsWith("libgomp")), false,
+            "Unexpected OpenMP runtime or package metadata in " + directory);
+        }
         const svg = await satori(
           createElement("div", { style: { display: "flex", background: "white", width: 80, height: 40 } }),
           { width: 80, height: 40, fonts: [] },
