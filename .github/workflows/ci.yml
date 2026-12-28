@@ -61,3 +61,10 @@ jobs:
           done
           cat "$RUNNER_TEMP/agentguard.log"
           exit 1
+      - name: Build the Worker and apply its local D1 migrations
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          npm run build:worker
+          node node_modules/wrangler/bin/wrangler.js d1 migrations apply DB --local \
+            --config dist/server/wrangler.json --persist-to "$RUNNER_TEMP/agentguard-d1"
