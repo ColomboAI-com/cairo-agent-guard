@@ -11,6 +11,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 
 const postgres = "postgres@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f";
+const args = process.argv.slice(2);
+assert.ok(args.length === 0 || (args.length === 2 && args[0] === "--image" && /^sha256:[a-f0-9]{64}$/.test(args[1])),
+  "Pass an exact image digest to qualify the container");
+const image = args[1];
 const suffix = randomBytes(6).toString("hex");
 const name = "cairo-cert-pg-" + suffix;
 const volume = "cairo-cert-tls-" + suffix;
@@ -40,46 +44,117 @@ async function unusedHttpPort() {
   return port;
 }
 
-async function checkSite(settings, expectedStatus, formExpected) {
-  const port = await unusedHttpPort();
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CAIRO_CERTIFICATION_")));
-  const app = spawn(process.execPath, ["node_modules/vinext/dist/cli.js", "start", "--hostname", "127.0.0.1", "--port", String(port)],
-    { env: { ...env, ...settings }, stdio: "ignore", windowsHide: true });
-  const closed = once(app, "close");
-  const url = `http://127.0.0.1:${port}/AgentGuard`;
-  try {
-    let page;
-    for (let i = 0; i < 30 && !page; i++) {
-      page = await fetch(url, { signal: AbortSignal.timeout(1500) }).catch(() => undefined);
-      if (!page) await sleep(200);
-    }
-    assert.equal(page?.status, 200);
-    const html = await page.text();
-    assert.equal(/<form\b[^>]*class="cert-form"/i.test(html), formExpected);
-    const response = await fetch(url + "/api/certification/applications", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(sample), redirect: "error", signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(response.status, expectedStatus);
-    const body = await response.json();
-    if (expectedStatus === 201) {
-      assert.equal(body.status, "received");
-      assert.match(body.application_id, /^cert_[0-9a-f-]{36}$/i);
-      assert.match(psql(`SELECT DISTINCT s.version FROM pg_stat_ssl s
-        JOIN pg_stat_activity a USING (pid)
-        WHERE a.application_name='cairo-certification' AND a.usename='${role}' AND s.ssl;`), /^TLSv1\.[23]$/);
-    } else {
-      assert.equal(typeof body.error, "string");
-      assert.equal(body.application_id, undefined);
-    }
-    return body.application_id;
-  } finally {
-    if (app.exitCode === null) app.kill();
-    await closed;
+async function requestIntake(url, application) {
+  let page;
+  for (let attempt = 0; attempt < 30 && !page; attempt++) {
+    page = await fetch(url, { signal: AbortSignal.timeout(1500) }).catch(() => undefined);
+    if (!page) await new Promise(resolve => setTimeout(resolve, 200));
   }
+  if (!page) throw new Error("Agent Guard did not become reachable");
+  const html = await page.text();
+  const asset = await fetch(url + "/agentguard-launch-og.png", {
+    redirect: "error", signal: AbortSignal.timeout(5000),
+  });
+  const assetBytes = Buffer.from(await asset.arrayBuffer());
+  if (asset.status !== 200 || assetBytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+    throw new Error("Expected the packaged Cairo share image");
+  }
+  const response = await fetch(url + "/api/certification/applications", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(application), redirect: "error", signal: AbortSignal.timeout(10_000),
+  });
+  return {
+    pageStatus: page.status,
+    formPresent: /<form\b[^>]*class="cert-form"/i.test(html),
+    status: response.status,
+    body: await response.json(),
+  };
+}
+
+function verifyApplicationTls(result) {
+  if (result.status !== 201) return;
+  assert.match(psql(`SELECT DISTINCT s.version FROM pg_stat_ssl s
+    JOIN pg_stat_activity a USING (pid)
+    WHERE a.application_name='cairo-certification' AND a.usename='${role}' AND s.ssl;`), /^TLSv1\.[23]$/);
+}
+
+async function checkSite(settings, expectedStatus, formExpected) {
+  let result;
+  if (image) {
+    const web = "cairo-cert-web-" + randomBytes(6).toString("hex");
+    const env = {
+      ...settings,
+      CAIRO_CERTIFICATION_DB_PORT: "5432",
+      CAIRO_CERTIFICATION_DB_CA_FILE: new Map([[caFile, "/certs/ca.pem"], [otherCaFile, "/certs/other.pem"]])
+        .get(settings.CAIRO_CERTIFICATION_DB_CA_FILE) ?? "",
+    };
+    const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+    docker(["run", "--rm", "-d", "--name", web, "--network", "container:" + name,
+      "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp",
+      "--mount", fixtures + ",readonly", ...envArgs, image]);
+    try {
+      const probe = `
+        import assert from "node:assert/strict";
+        import { existsSync } from "node:fs";
+        assert.equal(process.getuid(), 65532);
+        for (const file of ["/bin/sh", "/nodejs/bin/npm", "/app/node_modules/eslint"]) {
+          assert.equal(existsSync(file), false, "Build tool present: " + file);
+        }
+        const request = ${requestIntake.toString()};
+        console.log(JSON.stringify(await request("http://127.0.0.1:3000/AgentGuard", ${JSON.stringify(sample)})));
+      `;
+      result = JSON.parse(docker(["exec", "-i", web, "/nodejs/bin/node", "--input-type=module"], probe));
+      verifyApplicationTls(result);
+    } finally {
+      docker(["stop", "--time", "5", web]);
+    }
+  } else {
+    const port = await unusedHttpPort();
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CAIRO_CERTIFICATION_")));
+    const app = spawn(process.execPath, ["node_modules/vinext/dist/cli.js", "start", "--hostname", "127.0.0.1", "--port", String(port)],
+      { env: { ...env, ...settings }, stdio: "ignore", windowsHide: true });
+    const closed = once(app, "close");
+    try {
+      result = await requestIntake(`http://127.0.0.1:${port}/AgentGuard`, sample);
+      verifyApplicationTls(result);
+    } finally {
+      if (app.exitCode === null) app.kill();
+      await closed;
+    }
+  }
+
+  const { body } = result;
+  assert.equal(result.pageStatus, 200);
+  assert.equal(result.formPresent, formExpected);
+  assert.equal(result.status, expectedStatus);
+  if (expectedStatus === 201) {
+    assert.equal(body.status, "received");
+    assert.match(body.application_id, /^cert_[0-9a-f-]{36}$/i);
+  } else {
+    assert.equal(typeof body.error, "string");
+    assert.equal(body.application_id, undefined);
+  }
+  return body.application_id;
 }
 
 try {
+  if (image) {
+    assert.equal(docker(["image", "inspect", image, "--format", "{{.Os}}/{{.Architecture}}"]), "linux/amd64");
+    docker(["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+      "--security-opt", "no-new-privileges", "--entrypoint", "/nodejs/bin/node", image, "--input-type=module", "--eval", `
+        import assert from "node:assert/strict";
+        import { createElement } from "react";
+        import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+        import satori from "satori";
+        const svg = await satori(
+          createElement("div", { style: { display: "flex", background: "white", width: 80, height: 40 } }),
+          { width: 80, height: 40, fonts: [] },
+        );
+        assert.match(svg, /^<svg /);
+        const contents = unzipSync(zipSync({ "fixture.svg": strToU8(svg) }));
+        assert.equal(strFromU8(contents["fixture.svg"]), svg);
+      `]);
+  }
   docker(["volume", "create", volume]);
   volumeCreated = true;
   docker(["run", "--rm", "-i", "--network", "none", "--mount", fixtures, "--entrypoint", "sh", postgres], `
@@ -147,7 +222,7 @@ GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${ta
     await writer.end();
   }
   assert.equal(psql(`SELECT count(*) FROM ${table};`), "1");
-  console.log("Node PostgreSQL intake passed: opt-in, trusted TLS, wrong CA and hostname denial, one durable row, insert-only authority.");
+  console.log(`Node PostgreSQL intake passed${image ? " in " + image : ""}: opt-in, trusted TLS, wrong CA and hostname denial, one durable row, insert-only authority.`);
 } finally {
   try {
     if (postgresStarted) docker(["stop", "--time", "5", name]);
