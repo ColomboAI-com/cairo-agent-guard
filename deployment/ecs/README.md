@@ -43,3 +43,30 @@ node deployment/ecs/verify-task-definition.mjs qualification-receipt.json REVIEW
 ```
 
 The verifier checks the exact active revision, Fargate task settings, execution role, image digest, health command, and the sole hardened container. It includes the input digests in a receipt without printing environment values or secret references. Separately verify the capture came from the approved account and observer, then verify task placement, live connectivity, application behavior and rollback during the authorized staging run.
+
+## Verify captured running task evidence
+
+Use these offline checks with full responses from the scoped observer during an authorized staging run. Capture all three AWS responses in the same observation window for the approved account, region, task and interface. Record the time and observer identity, then obtain independent SHA-256 pins for the retained files.
+
+Capture the full JSON responses, unedited:
+
+| File | AWS response | Shape the verifier expects |
+| --- | --- | --- |
+| `described-task-definition.json` | [DescribeTaskDefinition](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTaskDefinition.html) for the approved revision ARN | `{ "taskDefinition": { ... } }`, checked by `verify-task-definition.mjs` |
+| `described-tasks.json` | [DescribeTasks](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTasks.html) for the approved cluster and task ARN | `{ "tasks": [one task], "failures": [] }`. The task has `attachments[0]` of type `ElasticNetworkInterface` with `details` entries `{ "name", "value" }` for `networkInterfaceId`, `subnetId` and `privateIPv4Address` (optionally `macAddress`, `privateDnsName`) |
+| `described-network-interfaces.json` | [EC2 DescribeNetworkInterfaces](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkInterfaces.html) for the ENI ID in that attachment | `{ "NetworkInterfaces": [one interface] }` with `Status`, `OwnerId`, `SubnetId`, `AvailabilityZone`, `Groups`, `PrivateIpAddress`, `PrivateIpAddresses` and `Ipv6Addresses` |
+
+```powershell
+node deployment/ecs/verify-running-task.mjs qualification-receipt.json RECEIPT_SHA256 staging-bindings.json BINDINGS_SHA256 APPROVED_TASK_DEFINITION_ARN described-task-definition.json TASK_DEFINITION_SHA256 APPROVED_TASK_ARN described-tasks.json TASKS_SHA256 described-network-interfaces.json INTERFACES_SHA256
+```
+
+The tool reads each input as a bounded regular file without following a symlink where the platform supports it, and compares its digest before parsing. It reuses the task-definition verifier and the staging renderer. It then requires:
+
+- exactly one task, empty `failures`, and the approved task ARN, cluster and task-definition revision;
+- `FARGATE` on the exact reviewed Linux platform version, desired and last status `RUNNING`, `CONNECTED`, `HEALTHY`, and `enableExecuteCommand` explicitly `false`;
+- one running, healthy container with the declared name, image reference and qualified image digest;
+- no runtime overrides beyond the provider no-op shapes: absent or empty `overrides`, empty `containerOverrides`, or one entry naming `cairo-agent-guard` with only empty `command`, `environment`, `environmentFiles` or `resourceRequirements` lists;
+- one attached ENI with unique detail names, in an approved subnet, matching one `in-use` EC2 interface in the approved account and availability zone with exactly the approved security groups and a single matching primary private IPv4 address;
+- a single primary private IPv4, with public associations and delegated IPv4 or IPv6 address space excluded.
+
+The receipt records the historical task and placement match. Keep it alongside the separately verified live routes, application and recovery checks, and customer release decision.
