@@ -24,7 +24,7 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
       - name: Verify ECS staging plan and binding observation
-        run: node --test deployment/ecs/render-staging.test.mjs deployment/ecs/observe-staging.test.mjs
+        run: node --test deployment/ecs/render-staging.test.mjs deployment/ecs/observe-staging.test.mjs website/tests/launch-page-probe.test.mjs
       - name: Build the exact source as a Linux AMD64 image
         shell: bash
         run: |
@@ -33,6 +33,20 @@ jobs:
           digest="$(docker image inspect cairo-agent-guard:qualification --format '{{.Descriptor.Digest}}')"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "CAIRO_RUNTIME_MANIFEST=$digest" >> "$GITHUB_ENV"
+      - name: Verify the packaged ECS launch health command
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="$(docker run --rm -d --network none --read-only --cap-drop ALL "$CAIRO_RUNTIME_MANIFEST")"
+          trap 'docker stop --time 5 "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" /nodejs/bin/node /app/scripts/check-launch-page.mjs http://127.0.0.1:3000/AgentGuard; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
       - name: Qualify certification intake on the exact image
         working-directory: website
         run: |

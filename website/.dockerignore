@@ -18,3 +18,5 @@
 !vite.config.ts
 !worker/
 !worker/**
+!scripts/
+!scripts/check-launch-page.mjs

@@ -36,8 +36,9 @@ test("renders a nonroot, read-only Fargate task and a separate private placement
   assert.equal(container.user, "65532:65532");
   assert.equal(container.readonlyRootFilesystem, true);
   assert.deepEqual(container.linuxParameters.capabilities.drop, ["ALL"]);
-  assert.equal(container.healthCheck.command[0], "CMD");
-  assert.match(container.healthCheck.command.at(-1), /127\.0\.0\.1:3000\/AgentGuard/);
+  assert.deepEqual(container.healthCheck.command, [
+    "CMD", "/nodejs/bin/node", "/app/scripts/check-launch-page.mjs", "http://127.0.0.1:3000/AgentGuard",
+  ]);
   assert.equal(taskDefinition.taskRoleArn, undefined);
   assert.equal(taskDefinition.executionRoleArn, bindings.executionRoleArn);
   assert.equal(taskDefinition.networkMode, "awsvpc");

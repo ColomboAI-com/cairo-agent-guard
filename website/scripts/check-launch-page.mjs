@@ -16,7 +16,15 @@ const response = await fetch(url, {
 assert.equal(response.status, 200, "Agent Guard must respond directly");
 assert.match(response.headers.get("content-type") ?? "", /^text\/html(?:;|$)/i);
 
-const html = await response.text();
+assert.ok(response.body, "Expected an Agent Guard HTML body");
+const chunks = [];
+let bytes = 0;
+for await (const chunk of response.body) {
+  bytes += chunk.byteLength;
+  assert.ok(bytes <= 1024 * 1024, "Agent Guard HTML exceeded the launch probe limit");
+  chunks.push(chunk);
+}
+const html = Buffer.concat(chunks).toString("utf8");
 const title = html.match(/<title>([^<]*)<\/title>/i)?.[1];
 assert.match(title ?? "", /^Cairo Agent Guard\b/, "Expected the Cairo Agent Guard page title");
 const canonicalTag = html.match(/<link\s+[^>]*\brel="canonical"[^>]*>/i)?.[0];
