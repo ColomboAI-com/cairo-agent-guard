@@ -36,10 +36,10 @@ The resulting timestamped receipt includes both input file hashes, the exact ECR
 
 ## Verify a registered ECS task revision
 
-Before an authorized staging run, have the scoped observer capture the full `DescribeTaskDefinition` response for the approved staging ARN with its numeric revision. Retain the response in the restricted evidence record and obtain its SHA-256 from the reviewer. Verify it with the same approved image receipt and staging bindings used by the renderer. [ECS DescribeTaskDefinition](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTaskDefinition.html)
+Before an authorized staging run, have the scoped observer capture the full `DescribeTaskDefinition` response for the approved staging ARN with its numeric revision. Retain the response, approved image receipt and staging bindings in the restricted evidence record. Obtain the SHA-256 of all three files from the reviewer and use the same inputs as the staging renderer. [ECS DescribeTaskDefinition](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTaskDefinition.html)
 
 ```powershell
-node deployment/ecs/verify-task-definition.mjs qualification-receipt.json staging-bindings.json APPROVED_TASK_DEFINITION_ARN described-task-definition.json INDEPENDENT_RESPONSE_SHA256
+node deployment/ecs/verify-task-definition.mjs qualification-receipt.json REVIEWED_RECEIPT_SHA256 staging-bindings.json REVIEWED_BINDINGS_SHA256 APPROVED_TASK_DEFINITION_ARN described-task-definition.json INDEPENDENT_RESPONSE_SHA256
 ```
 
 The verifier checks the exact active revision, Fargate task settings, execution role, image digest, health command, and the sole hardened container. It includes the input digests in a receipt without printing environment values or secret references. Separately verify the capture came from the approved account and observer, then verify task placement, live connectivity, application behavior and rollback during the authorized staging run.

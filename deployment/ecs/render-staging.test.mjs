@@ -96,27 +96,32 @@ test("refuses task and container changes that would invalidate the reviewed conf
   }
 });
 
-test("CLI verifies independently pinned response bytes before issuing a receipt", () => {
+test("CLI verifies independently pinned qualification, binding and ECS response bytes", () => {
   const dir = mkdtempSync(join(tmpdir(), "cairo-task-readback-"));
   const files = ["receipt.json", "bindings.json", "response.json"].map(name => join(dir, name));
   const script = fileURLToPath(new URL("./verify-task-definition.mjs", import.meta.url));
-  const response = JSON.stringify(registeredTask(bindings));
-  const pin = createHash("sha256").update(response).digest("hex");
+  const bodies = [JSON.stringify(receipt), JSON.stringify(bindings), JSON.stringify(registeredTask(bindings))];
+  const pins = bodies.map(body => createHash("sha256").update(body).digest("hex"));
   const written = [];
   try {
-    for (const [index, body] of [JSON.stringify(receipt), JSON.stringify(bindings), response].entries()) {
+    for (const [index, body] of bodies.entries()) {
       writeFileSync(files[index], body);
       written.push(files[index]);
     }
-    const run = sha => spawnSync(process.execPath, [script, files[0], files[1], taskArn, files[2], sha],
+    const run = () => spawnSync(process.execPath, [script, files[0], pins[0], files[1], pins[1], taskArn, files[2], pins[2]],
       { encoding: "utf8" });
-    const result = run(pin);
+    const result = run();
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(JSON.parse(result.stdout).responseSha256, pin);
-    const altered = run("0".repeat(64));
-    assert.equal(altered.status, 1);
-    assert.equal(altered.stdout, "");
-    assert.match(altered.stderr, /response digest differs/);
+    const verified = JSON.parse(result.stdout);
+    assert.deepEqual([verified.receiptSha256, verified.bindingsSha256, verified.responseSha256], pins);
+    for (const [index, error] of [/Qualification receipt digest differs/, /Staging binding digest differs/, /ECS response digest differs/].entries()) {
+      writeFileSync(files[index], bodies[index] + "\n");
+      const altered = run();
+      assert.equal(altered.status, 1);
+      assert.equal(altered.stdout, "");
+      assert.match(altered.stderr, error);
+      writeFileSync(files[index], bodies[index]);
+    }
   } finally {
     for (const file of written) unlinkSync(file);
     rmdirSync(dir);

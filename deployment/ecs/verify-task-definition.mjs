@@ -77,15 +77,17 @@ function readInput(path) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    const [receiptPath, bindingsPath, approvedArn, responsePath, responseSha256] = process.argv.slice(2);
-    requireMatch(process.argv.length === 7 && /^[a-f0-9]{64}$/.test(responseSha256),
-      "Pass the qualification receipt, staging bindings, approved ARN, ECS response file and its independent SHA-256.");
+    const [receiptPath, receiptPin, bindingsPath, bindingsPin, approvedArn, responsePath, responsePin] = process.argv.slice(2);
+    requireMatch(process.argv.length === 9 && [receiptPin, bindingsPin, responsePin].every(pin => /^[a-f0-9]{64}(?![\s\S])/.test(pin)),
+      "Pass the qualification receipt, staging bindings, approved ARN and ECS response with independent file digests.");
     const inputs = [receiptPath, bindingsPath, responsePath].map(readInput);
     const [receiptSha256, bindingsSha256, observedSha256] = inputs.map(sha256);
-    requireMatch(responseSha256 === observedSha256, "ECS response digest differs from the independent capture record.");
+    requireMatch(receiptPin === receiptSha256, "Qualification receipt digest differs from the independent review.");
+    requireMatch(bindingsPin === bindingsSha256, "Staging binding digest differs from the independent review.");
+    requireMatch(responsePin === observedSha256, "ECS response digest differs from the independent capture record.");
     const [receipt, bindings, response] = inputs.map(bytes => JSON.parse(bytes.toString("utf8")));
     const result = verifyTaskDefinition(receipt, bindings, approvedArn, response);
-    console.log(JSON.stringify({ ...result, receiptSha256, bindingsSha256, responseSha256 }, null, 2));
+    console.log(JSON.stringify({ ...result, receiptSha256, bindingsSha256, responseSha256: observedSha256 }, null, 2));
   } catch (error) {
     console.error(error instanceof SyntaxError ? "Expected valid JSON review inputs." : error.message);
     process.exitCode = 1;
