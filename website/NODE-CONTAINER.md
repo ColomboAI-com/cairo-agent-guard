@@ -2,6 +2,12 @@
 
 The container listens on port 3000 and serves the product at `/AgentGuard`. It runs as UID and GID 65532 with a read-only root in the qualification fixture. The runtime starts through Vinext's Node server.
 
+The runtime uses a pinned Node binary and Ubuntu 22.04 package slices. The build
+checks the security fix floors for glibc, libgcc and libstdc++. The image retains
+the Chisel package inventory at `/var/lib/chisel/manifest.wall`. Include that
+inventory when assessing operating-system vulnerabilities, since a scanner that
+only looks for a dpkg database can miss the sliced packages.
+
 Build from this directory with `docker build --platform linux/amd64 -t cairo-agent-guard:qualification .`. To browse the fixture, run `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp -p 127.0.0.1:3000:3000 cairo-agent-guard:qualification` and open `http://127.0.0.1:3000/AgentGuard`.
 
 The qualification workflow runs the packaged application against disposable PostgreSQL. Its retained archive and receipt identify the exact OCI manifest and repository tree tested.

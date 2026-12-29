@@ -256,11 +256,21 @@ try {
     docker(["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--entrypoint", "/nodejs/bin/node", image, "--input-type=module", "--eval", `
         import assert from "node:assert/strict";
-        import { readdirSync } from "node:fs";
+        import { existsSync, readFileSync, readdirSync } from "node:fs";
+        import { zstdDecompressSync } from "node:zlib";
         import { createElement } from "react";
         import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
         import satori from "satori";
-        for (const directory of ["/usr/lib/x86_64-linux-gnu", "/var/lib/dpkg/status.d", "/usr/share/doc"]) {
+        const chiselManifest = "/var/lib/chisel/manifest.wall";
+        const debianStatus = "/var/lib/dpkg/status.d";
+        assert.ok(existsSync(chiselManifest) || existsSync(debianStatus), "Runtime package inventory is missing");
+        if (existsSync(chiselManifest)) {
+          const records = zstdDecompressSync(readFileSync(chiselManifest)).toString("utf8").trim().split("\\n");
+          const packages = records.map(record => JSON.parse(record)).filter(record => record.kind === "package");
+          assert.ok(packages.some(record => record.name === "libstdc++6"), "C++ runtime package metadata is missing");
+          assert.ok(packages.every(record => !record.name.startsWith("libgomp")), "Unexpected OpenMP runtime package");
+        }
+        for (const directory of ["/usr/lib/x86_64-linux-gnu", debianStatus, "/usr/share/doc"].filter(existsSync)) {
           assert.equal(readdirSync(directory).some(name => name.startsWith("libgomp")), false,
             "Unexpected OpenMP runtime or package metadata in " + directory);
         }
