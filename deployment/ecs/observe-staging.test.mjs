@@ -185,7 +185,9 @@ test("observes exact private database groups and only reads approved secret meta
   assert.deepEqual(result.database, { instanceId: id, endpoint: database.host,
     secrets: [database.passwordSecretArn, database.caPemSecretArn],
     securityGroupEvidence: { protocol: "tcp", port: 5432,
-      groupPaths: [{ taskSecurityGroup: groupId, databaseSecurityGroup: dbGroupId }] } });
+      groupPaths: [{ taskSecurityGroup: groupId, databaseSecurityGroup: dbGroupId }],
+      ingressScope: "all-ingress-rules-on-attached-database-groups",
+      ingressSourceSecurityGroups: [groupId], maintenanceSourceSecurityGroups: [] } });
   assert.deepEqual(calls.find(call => call[1] === "describe-security-groups"),
     ["ec2", "describe-security-groups", "--group-ids", groupId, dbGroupId]);
   assert.equal(result.deploymentAuthorized, false);
@@ -228,4 +230,97 @@ test("refuses intake observation without approved attachments and a matching gro
     assert.throws(() => observeStagingBindings(receipt, fixture.dbBindings, fixture.aws, id), expected);
     assert.equal(fixture.calls.some(call => call[0] === "secretsmanager"), false);
   }
+});
+
+const otherDbGroupId = "sg-" + "3".repeat(17);
+const maintenanceGroupId = "sg-" + "4".repeat(17);
+
+function secondDatabaseGroup(f, IpPermissions) {
+  f.dbBindings.database.securityGroups.push(otherDbGroupId);
+  f.instance.VpcSecurityGroups.push({ VpcSecurityGroupId: otherDbGroupId, Status: "active" });
+  const group = { GroupId: otherDbGroupId, VpcId: vpcId, OwnerId: account, IpPermissions };
+  f.replies["ec2 describe-security-groups"].SecurityGroups.push(group);
+  return group;
+}
+
+test("rejects any unexpected ingress on another attached database group before secret metadata", () => {
+  const pg = { IpProtocol: "tcp", FromPort: 5432, ToPort: 5432 };
+  const fromTask = { ...pg, UserIdGroupPairs: [{ GroupId: groupId, UserId: account }] };
+  const valid = databaseFixture();
+  secondDatabaseGroup(valid, [fromTask]);
+  assert.deepEqual(observeStagingBindings(receipt, valid.dbBindings, valid.aws, id).database.securityGroupEvidence
+    .ingressSourceSecurityGroups, [groupId]);
+
+  for (const [rules, expected] of [
+    [[fromTask, { ...pg, IpRanges: [{ CidrIp: "0.0.0.0/0" }] }], /only approved security groups on TCP 5432/],
+    [[{ ...fromTask, IpRanges: [{ CidrIp: "10.0.0.0/8" }] }], /only approved security groups on TCP 5432/],
+    [[{ ...pg, Ipv6Ranges: [{ CidrIpv6: "::/0" }] }], /only approved security groups on TCP 5432/],
+    [[{ ...pg, PrefixListIds: [{ PrefixListId: "pl-fixture" }] }], /only approved security groups on TCP 5432/],
+    [[{ ...fromTask, IpProtocol: "-1", FromPort: undefined, ToPort: undefined }], /only approved security groups on TCP 5432/],
+    [[{ ...fromTask, FromPort: 22, ToPort: 22 }], /only approved security groups on TCP 5432/],
+    [[{ ...fromTask, ToPort: 5433 }], /only approved security groups on TCP 5432/],
+    [[{ ...pg, UserIdGroupPairs: [] }], /only approved security groups on TCP 5432/],
+    [[null], /only approved security groups on TCP 5432/],
+    [[{ ...pg, UserIdGroupPairs: [{ GroupId: groupId, UserId: "000011112222" }] }], /outside the approved task and maintenance/],
+    [[{ ...pg, UserIdGroupPairs: [{ GroupId: maintenanceGroupId, UserId: account }] }], /outside the approved task and maintenance/],
+    [[{ ...pg, UserIdGroupPairs: [{ GroupId: groupId, UserId: account, VpcPeeringConnectionId: "pcx-fixture" }] }],
+      /outside the approved task and maintenance/],
+    [[{ ...pg, UserIdGroupPairs: [{ GroupId: groupId, UserId: account, VpcId: "vpc-1234567890abcdef0" }] }],
+      /outside the approved task and maintenance/],
+    [[{ ...pg, UserIdGroupPairs: [null] }], /outside the approved task and maintenance/],
+    [undefined, /did not report database ingress rules/],
+  ]) {
+    const f = databaseFixture();
+    secondDatabaseGroup(f, rules);
+    assert.throws(() => observeStagingBindings(receipt, f.dbBindings, f.aws, id), expected);
+    assert.equal(f.calls.some(call => call[0] === "secretsmanager"), false);
+  }
+  const sameGroup = databaseFixture();
+  sameGroup.target.IpPermissions.push({ ...pg, IpRanges: [{ CidrIp: "0.0.0.0/0" }] });
+  assert.throws(() => observeStagingBindings(receipt, sameGroup.dbBindings, sameGroup.aws, id), /on TCP 5432/);
+  assert.equal(sameGroup.calls.some(call => call[0] === "secretsmanager"), false);
+});
+
+test("accepts only independently resolved, distinct maintenance sources for database ingress", () => {
+  const withMaintenance = () => {
+    const f = databaseFixture();
+    f.dbBindings.database.maintenanceSourceSecurityGroups = [maintenanceGroupId];
+    f.replies["ec2 describe-security-groups"].SecurityGroups.push(
+      { GroupId: maintenanceGroupId, VpcId: vpcId, OwnerId: account });
+    secondDatabaseGroup(f, [{ IpProtocol: "tcp", FromPort: 5432, ToPort: 5432,
+      UserIdGroupPairs: [{ GroupId: maintenanceGroupId, UserId: account }] }]);
+    return f;
+  };
+  const ok = withMaintenance();
+  const evidence = observeStagingBindings(receipt, ok.dbBindings, ok.aws, id).database.securityGroupEvidence;
+  assert.deepEqual(evidence.groupPaths, [{ taskSecurityGroup: groupId, databaseSecurityGroup: dbGroupId }]);
+  assert.deepEqual(evidence.ingressSourceSecurityGroups, [groupId, maintenanceGroupId]);
+  assert.deepEqual(evidence.maintenanceSourceSecurityGroups, [maintenanceGroupId]);
+  assert.deepEqual(ok.calls.find(call => call[1] === "describe-security-groups"),
+    ["ec2", "describe-security-groups", "--group-ids", groupId, dbGroupId, otherDbGroupId, maintenanceGroupId]);
+
+  const unresolved = withMaintenance();
+  unresolved.replies["ec2 describe-security-groups"].SecurityGroups.splice(2, 1);
+  assert.throws(() => observeStagingBindings(receipt, unresolved.dbBindings, unresolved.aws, id), /unexpected security groups/);
+  const foreign = withMaintenance();
+  foreign.replies["ec2 describe-security-groups"].SecurityGroups[2].OwnerId = "000011112222";
+  assert.throws(() => observeStagingBindings(receipt, foreign.dbBindings, foreign.aws, id), /groups must be in the subnet VPC/);
+  for (const f of [unresolved, foreign]) assert.equal(f.calls.some(call => call[0] === "secretsmanager"), false);
+
+  for (const [maintenance, expected] of [
+    [[maintenanceGroupId, maintenanceGroupId], /Invalid database maintenance source security group list/],
+    [[], /Invalid database maintenance source security group list/],
+    [["sg-bad"], /Invalid database maintenance source security group/],
+    [[groupId], /must be distinct/], [[dbGroupId], /must be distinct/],
+  ]) {
+    const f = databaseFixture();
+    f.dbBindings.database.maintenanceSourceSecurityGroups = maintenance;
+    assert.throws(() => observeStagingBindings(receipt, f.dbBindings, f.aws, id), expected);
+    assert.equal(f.calls.length, 0);
+  }
+  const peer = databaseFixture();
+  const peerBindings = { ...peer.dbBindings, ingressSourceSecurityGroups: [maintenanceGroupId],
+    database: { ...peer.dbBindings.database, maintenanceSourceSecurityGroups: [maintenanceGroupId] } };
+  assert.throws(() => observeStagingBindings(receipt, peerBindings, peer.aws, id), /must be distinct/);
+  assert.equal(peer.calls.length, 0);
 });

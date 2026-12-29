@@ -90,12 +90,18 @@ export function renderStaging(receipt, bindings) {
   };
 
   if (database !== undefined) {
-    const { host, name, user, passwordSecretArn, caPemSecretArn, securityGroups: databaseGroups } = object(
-      database, ["host", "name", "user", "passwordSecretArn", "caPemSecretArn", "securityGroups"], "staging database",
-    );
+    const { host, name, user, passwordSecretArn, caPemSecretArn, securityGroups: databaseGroups,
+      maintenanceSourceSecurityGroups: maintenanceGroups } = object(database,
+      ["host", "name", "user", "passwordSecretArn", "caPemSecretArn", "securityGroups", "maintenanceSourceSecurityGroups"],
+      "staging database");
     if (databaseGroups !== undefined && placement(databaseGroups, securityGroupPattern, Infinity, "database security group")
       .some(group => privatePlacement.securityGroups.includes(group) || ingressSourceSecurityGroups.includes(group))) {
       throw new Error("Database security groups must be distinct from the task and staging ingress groups.");
+    }
+    if (maintenanceGroups !== undefined && placement(maintenanceGroups, securityGroupPattern, Infinity,
+      "database maintenance source security group").some(group => privatePlacement.securityGroups.includes(group)
+        || ingressSourceSecurityGroups.includes(group) || (databaseGroups ?? []).includes(group))) {
+      throw new Error("Database maintenance source groups must be distinct from the task, staging ingress and database groups.");
     }
     if (typeof host !== "string" || !host.endsWith(`.${region}.rds.amazonaws.com`)
         || !/^[a-z0-9]+(?:[.-][a-z0-9]+)+$/.test(host)) throw new Error("Invalid regional RDS endpoint.");
