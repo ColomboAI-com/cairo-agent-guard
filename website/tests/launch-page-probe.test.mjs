@@ -40,3 +40,56 @@ test("the shipped launch probe refuses a generic HTTP 200, redirect, or oversize
     await once(server, "close");
   }
 });
+
+test("ingress qualification verifies the packaged styles and modules without following fallback routes", async () => {
+  const css = "/AgentGuard/_next/static/css/launch.fixture.css";
+  const js = "/AgentGuard/_next/static/chunks/launch-fixture.js";
+  const assets = `<link rel="stylesheet" href="${css}"><script type="module" src="${js}"></script>
+    <link rel="modulepreload" href="${js}"><script src="https://example.invalid/analytics.js"></script>`;
+  let markup = launch + assets;
+  let scriptStatus = 200;
+  let scriptType = "text/javascript";
+  let scriptBody = "export const launch = true;";
+  const seen = [];
+  const server = createServer((request, response) => {
+    seen.push(request.url);
+    if (request.url === "/AgentGuard") {
+      response.writeHead(200, { "Content-Type": "text/html" }).end(markup);
+    } else if (request.url === css) {
+      response.writeHead(200, { "Content-Type": "text/css" }).end("h1 { color: black }");
+    } else if (request.url === js) {
+      response.writeHead(scriptStatus, { "Content-Type": scriptType, ...(scriptStatus === 302 ? { Location: "/AgentGuard" } : {}) }).end(scriptBody);
+    } else {
+      response.writeHead(404).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const target = `http://127.0.0.1:${server.address().port}/AgentGuard`;
+  const check = () => execute(process.execPath, [probe, "--verify-assets", target], { timeout: 20_000 });
+  try {
+    assert.match((await check()).stdout, /Verified 2 same-origin Agent Guard assets/);
+    assert.deepEqual(seen.sort(), ["/AgentGuard", js, css].sort());
+    scriptStatus = 302;
+    const firstRequest = seen.length;
+    await assert.rejects(check(), error => /asset must respond directly/.test(error.stderr));
+    assert.equal(seen.slice(firstRequest).filter(path => path === "/AgentGuard").length, 1);
+    scriptStatus = 200;
+    scriptType = "text/html";
+    scriptBody = "<title>Cairo</title>";
+    await assert.rejects(check(), error => /Unexpected Agent Guard asset content type/.test(error.stderr));
+    scriptType = "application/javascript";
+    await assert.rejects(check(), error => /Expected packaged asset bytes/.test(error.stderr));
+    scriptBody = "";
+    await assert.rejects(check(), error => /Expected packaged asset bytes/.test(error.stderr));
+    markup = launch + assets.replaceAll(js, "/assets/general-app.js");
+    await assert.rejects(check(), error => /under the packaged static route/.test(error.stderr));
+    markup = launch;
+    await assert.rejects(check(), error => /styles and an executable script/.test(error.stderr));
+    markup = launch + `<link rel="stylesheet" href="${css}"><link rel="modulepreload" href="${js}">`;
+    await assert.rejects(check(), error => /styles and an executable script/.test(error.stderr));
+  } finally {
+    server.close();
+    await once(server, "close");
+  }
+});

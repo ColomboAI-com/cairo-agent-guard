@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 
 const canonical = "https://cairo.sh/AgentGuard";
 const dev = "https://dev.cairo.sh/AgentGuard";
-const url = new URL(process.argv[2] ?? canonical);
+const args = process.argv.slice(2);
+const verifyAssets = args[0] === "--verify-assets";
+if (verifyAssets) args.shift();
+assert.ok(args.length <= 1, "Expected an optional Agent Guard URL");
+const url = new URL(args[0] ?? canonical);
 const isLoopback = url.protocol === "http:" && url.hostname === "127.0.0.1"
   && url.pathname === "/AgentGuard" && !url.username && !url.password
   && !url.search && !url.hash;
@@ -32,5 +36,52 @@ assert.equal(canonicalTag?.match(/\bhref="([^"]+)"/i)?.[1], canonical, "Expected
 const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1];
 assert.match(heading?.replace(/<[^>]*>/g, "") ?? "", /Every AI Agent Needs an Identity/i,
   "Expected the Agent Guard launch heading");
+
+if (verifyAssets) {
+  const assets = new Map();
+  let hasBootstrap = false;
+  for (const [, tag, attributes] of html.matchAll(/<(script|link)\b([^>]*)>/gi)) {
+    const values = new Map([...attributes.matchAll(/\b([a-z][\w-]*)\s*=\s*(["'])(.*?)\2/gi)]
+      .map(([, key, , value]) => [key.toLowerCase(), value]));
+    const rel = values.get("rel")?.toLowerCase();
+    const isScript = tag.toLowerCase() === "script";
+    const type = rel === "stylesheet" ? "css" : "js";
+    const ref = isScript ? values.get("src")
+      : ["stylesheet", "modulepreload"].includes(rel) ? values.get("href") : undefined;
+    if (!ref) continue;
+    const asset = new URL(ref, url);
+    if (asset.origin !== url.origin) continue;
+    assert.ok(!asset.username && !asset.password && !asset.search && !asset.hash
+      && /^\/AgentGuard\/_next\/static\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.(?:css|js)$/.test(asset.pathname)
+      && asset.pathname.endsWith(`.${type}`), "Expected Agent Guard assets under the packaged static route");
+    if (isScript && [undefined, "module", "text/javascript", "application/javascript"].includes(values.get("type")?.toLowerCase())) {
+      hasBootstrap = true;
+    }
+    assets.set(asset.pathname, type);
+  }
+  assert.ok(hasBootstrap && [...assets.values()].includes("css") && assets.size <= 24, "Expected a bounded set of Agent Guard styles and an executable script");
+  const signal = AbortSignal.timeout(8_000);
+  await Promise.all([...assets].map(async ([path, type]) => {
+    const asset = await fetch(new URL(path, url), { redirect: "manual", signal });
+    try {
+      assert.equal(asset.status, 200, `Agent Guard asset must respond directly: ${path}`);
+      const mime = asset.headers.get("content-type") ?? "";
+      const contentType = type === "css" ? /^text\/css(?:;|$)/i : /^(?:text|application)\/(?:java|ecma)script(?:;|$)/i;
+      assert.match(mime, contentType, `Unexpected Agent Guard asset content type: ${path}`);
+      assert.ok(asset.body, `Expected Agent Guard asset content: ${path}`);
+      const reader = asset.body.getReader();
+      try {
+        const { value } = await reader.read();
+        const prefix = value ? Buffer.from(value.subarray(0, 512)).toString("utf8").trimStart() : "";
+        assert.ok(prefix && !/^<(?:!doctype|html|head|title|body)\b/i.test(prefix), `Expected packaged asset bytes: ${path}`);
+      } finally {
+        reader.releaseLock();
+      }
+    } finally {
+      await asset.body?.cancel();
+    }
+  }));
+  console.log(`Verified ${assets.size} same-origin Agent Guard assets`);
+}
 
 console.log(`Cairo Agent Guard page verified at ${url.href}`);

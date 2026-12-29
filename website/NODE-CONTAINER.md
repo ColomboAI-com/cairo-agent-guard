@@ -12,6 +12,8 @@ Build from this directory with `docker build --platform linux/amd64 -t cairo-age
 
 The qualification workflow runs the packaged application against disposable PostgreSQL. Its retained archive and receipt identify the exact OCI manifest and repository tree tested.
 
+For the production ingress check, run `node scripts/check-launch-page.mjs --verify-assets https://cairo.sh/AgentGuard` from `website`. For the dev route, use `https://dev.cairo.sh/AgentGuard`. The check verifies the launch page and its same-origin packaged styles and scripts, including direct responses and their content types. Run it after the ingress owner publishes the approved revision and before any customer intake verification.
+
 The PostgreSQL qualification also rehearses logical recovery. It stops the source application, exports only the synthetic certification rows, initializes the reviewed schema in a separate PostgreSQL instance, and restores the data in one transaction. It compares every original column, verifies intake stays off when the flag is absent, rejects the previous writer password, and exercises the new insert-only writer over verified TLS.
 
 To check compatibility with a previous retained runtime, load both verified Linux AMD64 images and run from this directory:
