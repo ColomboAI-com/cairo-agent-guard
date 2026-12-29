@@ -146,7 +146,7 @@ async function checkSite(settings, expectedStatus, formExpected, runtime = image
 
 
 async function startDatabase(password) {
-  docker(["run", "--rm", "-d", "--name", name, "--publish", "127.0.0.1::5432",
+  docker(["run", "-d", "--name", name, "--publish", "127.0.0.1::5432",
     "--tmpfs", "/var/lib/postgresql/data", "--mount", fixtures + ",readonly", "--env", `POSTGRES_PASSWORD=${adminPassword}`,
     "--env", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256",
     postgres, "-c", "ssl=on", "-c", "ssl_cert_file=/certs/server.pem", "-c", "ssl_key_file=/certs/server.key"]);
@@ -164,6 +164,12 @@ GRANT USAGE ON SCHEMA cairo_certification TO ${role};
 GRANT INSERT (id, organization, email, target, requested_level, summary) ON ${table} TO ${role};
 `);
   return binding;
+}
+
+function stopDatabase() {
+  docker(["stop", "--time", "5", name]);
+  docker(["rm", name]);
+  postgresStarted = false;
 }
 
 async function verifyWriterDenied(settings) {
@@ -201,8 +207,7 @@ async function verifyRecovery(settings) {
     "--data-only", "--table", table, "--file", "/tmp/certification.dump"]);
   docker(["cp", name + ":/tmp/certification.dump", backupFile]);
   const backupDigest = createHash("sha256").update(await readFile(backupFile)).digest("hex");
-  docker(["stop", "--time", "5", name]);
-  postgresStarted = false;
+  stopDatabase();
 
   name += "-restore";
   const password = randomBytes(16).toString("hex");
@@ -313,7 +318,7 @@ chmod 0600 server.key ca.key other.key
   console.log(`Node PostgreSQL intake passed${image ? " in " + image : ""}: opt-in, file and injected PEM TLS, wrong CA and hostname denial, one durable row per CA mode, insert-only authority.`);
 } finally {
   try {
-    if (postgresStarted) docker(["stop", "--time", "5", name]);
+    if (postgresStarted) stopDatabase();
   } finally {
     try {
       if (volumeCreated) docker(["volume", "rm", volume]);
