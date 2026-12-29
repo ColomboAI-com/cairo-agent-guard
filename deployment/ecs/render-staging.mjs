@@ -75,8 +75,7 @@ export function renderStaging(receipt, bindings) {
     portMappings: [{ containerPort: 3000, protocol: "tcp" }],
     healthCheck: {
       command: [
-        "CMD", "/nodejs/bin/node", "-e",
-        "fetch('http://127.0.0.1:3000/AgentGuard',{redirect:'manual',signal:AbortSignal.timeout(3000)}).then(response=>process.exit(response.status===200?0:1),()=>process.exit(1))",
+        "CMD", "/nodejs/bin/node", "/app/scripts/check-launch-page.mjs", "http://127.0.0.1:3000/AgentGuard",
       ],
       interval: 30,
       timeout: 5,

@@ -28,6 +28,7 @@ COPY --from=runtime-libraries /selected/ /
 COPY --from=node-runtime /nodejs/ /nodejs/
 COPY --from=build /app/package.json ./
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/scripts/check-launch-page.mjs ./scripts/check-launch-page.mjs
 COPY --from=production-dependencies /app/node_modules ./node_modules
 USER 65532:65532
 EXPOSE 3000
