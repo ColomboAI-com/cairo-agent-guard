@@ -31,8 +31,9 @@ function privateRouteTables(routeTables, subnets) {
   });
 }
 
+const noEntries = value => value === undefined || (Array.isArray(value) && value.length === 0);
+
 function observeIngress(groups, taskGroupIds, approvedPeers, account, vpcId, port) {
-  const noEntries = value => value === undefined || (Array.isArray(value) && value.length === 0);
   const seenPeers = new Set();
   for (const group of groups.filter(group => taskGroupIds.includes(group.GroupId))) {
     requireObserved(Array.isArray(group.IpPermissions), "AWS did not report task ingress rules.");
@@ -62,7 +63,29 @@ function hasDatabaseRule(rules, otherGroupId, account, vpcId) {
       && peer.VpcPeeringConnectionId === undefined && peer.PeeringStatus === undefined));
 }
 
-function observeDatabase(aws, database, instanceId, vpcId, account, taskGroups, databaseGroups) {
+function observeDatabaseIngress(databaseGroups, approvedSources, account, vpcId) {
+  const seenSources = new Set();
+  for (const group of databaseGroups) {
+    requireObserved(Array.isArray(group.IpPermissions), "AWS did not report database ingress rules.");
+    for (const rule of group.IpPermissions) {
+      requireObserved(["tcp", "6"].includes(rule?.IpProtocol) && rule.FromPort === 5432 && rule.ToPort === 5432
+        && noEntries(rule.IpRanges) && noEntries(rule.Ipv6Ranges) && noEntries(rule.PrefixListIds)
+        && Array.isArray(rule.UserIdGroupPairs) && rule.UserIdGroupPairs.length > 0,
+      "Database ingress may use only approved security groups on TCP 5432.");
+      for (const peer of rule.UserIdGroupPairs) {
+        requireObserved(approvedSources.includes(peer?.GroupId)
+          && (peer.UserId === undefined || peer.UserId === account)
+          && (peer.VpcId === undefined || peer.VpcId === vpcId)
+          && peer.VpcPeeringConnectionId === undefined && peer.PeeringStatus === undefined,
+        "Database ingress includes a source outside the approved task and maintenance groups.");
+        seenSources.add(peer.GroupId);
+      }
+    }
+  }
+  return [...seenSources];
+}
+
+function observeDatabase(aws, database, instanceId, vpcId, account, taskGroups, databaseGroups, maintenanceGroups) {
   const { DBInstances: instances } = aws("rds", "describe-db-instances", "--db-instance-identifier", instanceId);
   const instance = instances?.[0];
   requireObserved(instances?.length === 1 && instance.DBInstanceIdentifier === instanceId
@@ -81,6 +104,8 @@ function observeDatabase(aws, database, instanceId, vpcId, account, taskGroups, 
     .map(target => ({ taskSecurityGroup: task.GroupId, databaseSecurityGroup: target.GroupId })));
   requireObserved(groupPaths.length > 0,
     "The approved groups do not show task egress and matching PostgreSQL ingress.");
+  const ingressSourceSecurityGroups = observeDatabaseIngress(databaseGroups,
+    [...taskGroups.map(group => group.GroupId), ...maintenanceGroups], account, vpcId);
   const secrets = [database.passwordSecretArn, database.caPemSecretArn].map(arn => {
     const secret = aws("secretsmanager", "describe-secret", "--secret-id", arn);
     const current = Object.values(secret.VersionIdsToStages ?? {}).filter(stages => stages.includes("AWSCURRENT"));
@@ -89,7 +114,9 @@ function observeDatabase(aws, database, instanceId, vpcId, account, taskGroups, 
     return arn;
   });
   return { instanceId, endpoint: database.host, secrets,
-    securityGroupEvidence: { protocol: "tcp", port: 5432, groupPaths } };
+    securityGroupEvidence: { protocol: "tcp", port: 5432, groupPaths,
+      ingressScope: "all-ingress-rules-on-attached-database-groups", ingressSourceSecurityGroups,
+      maintenanceSourceSecurityGroups: maintenanceGroups } };
 }
 
 export function observeStagingBindings(receipt, bindings, aws, instanceId) {
@@ -127,7 +154,9 @@ export function observeStagingBindings(receipt, bindings, aws, instanceId) {
   requireObserved(/^vpc-[a-f0-9]+$/.test(vpcId ?? "") && actualSubnets.every(subnet =>
     subnet.OwnerId === account && subnet.State === "available" && subnet.VpcId === vpcId
     && subnet.MapPublicIpOnLaunch === false), "The ECS subnets must be available, private and in one approved account VPC.");
-  const approvedGroups = [...securityGroups, ...ingressSourceSecurityGroups, ...(database?.securityGroups ?? [])];
+  const maintenanceGroups = database?.maintenanceSourceSecurityGroups ?? [];
+  const approvedGroups = [...securityGroups, ...ingressSourceSecurityGroups, ...(database?.securityGroups ?? []),
+    ...maintenanceGroups];
   const { SecurityGroups: groups } = aws("ec2", "describe-security-groups", "--group-ids", ...approvedGroups);
   exactResources(groups, "GroupId", approvedGroups, "security groups");
   requireObserved(groups.every(group => group.OwnerId === account && group.VpcId === vpcId),
@@ -153,7 +182,7 @@ export function observeStagingBindings(receipt, bindings, aws, instanceId) {
     clusterArn, vpcId, routes: effectiveRoutes, securityGroups, ingress, executionRoleArn, logGroup,
     database: database ? observeDatabase(aws, database, instanceId, vpcId, account,
       groups.filter(group => securityGroups.includes(group.GroupId)),
-      groups.filter(group => database.securityGroups.includes(group.GroupId))) : null,
+      groups.filter(group => database.securityGroups.includes(group.GroupId)), maintenanceGroups) : null,
     deploymentAuthorized: false,
   };
 }
