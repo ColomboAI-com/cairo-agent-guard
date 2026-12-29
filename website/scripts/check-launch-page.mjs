@@ -40,21 +40,23 @@ assert.match(heading?.replace(/<[^>]*>/g, "") ?? "", /Every AI Agent Needs an Id
 if (verifyAssets) {
   const assets = new Map();
   let hasBootstrap = false;
-  for (const [, tag, attributes] of html.matchAll(/<(script|link)\b([^>]*)>/gi)) {
-    const values = new Map([...attributes.matchAll(/\b([a-z][\w-]*)\s*=\s*(["'])(.*?)\2/gi)]
-      .map(([, key, , value]) => [key.toLowerCase(), value]));
-    const rel = values.get("rel")?.toLowerCase();
+  const document = html.replace(/<!--[\s\S]*?-->/g, "");
+  for (const [, tag, attributes] of document.matchAll(/<(script|link)\b((?:[^'">]|"[^"]*"|'[^']*')*)>/gi)) {
+    const values = new Map([...attributes.matchAll(/([a-z][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi)]
+      .map(([, key, quoted, singleQuoted, bare]) => [key.toLowerCase(), quoted ?? singleQuoted ?? bare ?? ""]));
+    const rel = values.get("rel")?.toLowerCase().split(/\s+/) ?? [];
     const isScript = tag.toLowerCase() === "script";
-    const type = rel === "stylesheet" ? "css" : "js";
+    const type = rel.includes("stylesheet") ? "css" : "js";
     const ref = isScript ? values.get("src")
-      : ["stylesheet", "modulepreload"].includes(rel) ? values.get("href") : undefined;
+      : rel.includes("stylesheet") || rel.includes("modulepreload") ? values.get("href") : undefined;
     if (!ref) continue;
     const asset = new URL(ref, url);
     if (asset.origin !== url.origin) continue;
     assert.ok(!asset.username && !asset.password && !asset.search && !asset.hash
       && /^\/AgentGuard\/_next\/static\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.(?:css|js)$/.test(asset.pathname)
       && asset.pathname.endsWith(`.${type}`), "Expected Agent Guard assets under the packaged static route");
-    if (isScript && [undefined, "module", "text/javascript", "application/javascript"].includes(values.get("type")?.toLowerCase())) {
+    const scriptType = (values.get("type") ?? "").trim().toLowerCase();
+    if (isScript && !values.has("nomodule") && ["", "module", "text/javascript", "application/javascript"].includes(scriptType)) {
       hasBootstrap = true;
     }
     assets.set(asset.pathname, type);
@@ -73,7 +75,7 @@ if (verifyAssets) {
       try {
         const { value } = await reader.read();
         const prefix = value ? Buffer.from(value.subarray(0, 512)).toString("utf8").trimStart() : "";
-        assert.ok(prefix && !/^<(?:!doctype|html|head|title|body)\b/i.test(prefix), `Expected packaged asset bytes: ${path}`);
+        assert.ok(prefix && !prefix.startsWith("<"), `Expected packaged asset bytes: ${path}`);
       } finally {
         reader.releaseLock();
       }
