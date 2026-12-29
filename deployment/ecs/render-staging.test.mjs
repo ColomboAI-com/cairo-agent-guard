@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { renderStaging } from "./render-staging.mjs";
+import { verifyRunningTask } from "./verify-running-task.mjs";
 import { verifyTaskDefinition } from "./verify-task-definition.mjs";
 
 const receipt = {
@@ -122,6 +123,166 @@ test("CLI verifies independently pinned qualification, binding and ECS response 
       assert.match(altered.stderr, error);
       writeFileSync(files[index], bodies[index]);
     }
+  } finally {
+    for (const file of written) unlinkSync(file);
+    rmdirSync(dir);
+  }
+});
+
+const runningTaskId = "0123456789abcdef".repeat(2);
+const runningTaskArn = `arn:aws:ecs:${bindings.region}:${bindings.account}:task/cairo-staging-fixture/${runningTaskId}`;
+const eniId = "eni-0123456789abcdef0";
+const privateIp = "10.0.1.25";
+const privateDns = "ip-10-0-1-25.ec2.internal";
+const macAddress = "0a:1b:2c:3d:4e:5f";
+const attachmentId = "a1b2c3d4-5678-90ab-cdef-111122223333";
+
+function runningEvidence() {
+  const task = {
+    taskArn: runningTaskArn, clusterArn: bindings.clusterArn, taskDefinitionArn: taskArn, group: "family:cairo-agent-guard-staging",
+    launchType: "FARGATE", platformVersion: "1.4.0", platformFamily: "Linux", cpu: "256", memory: "512",
+    desiredStatus: "RUNNING", lastStatus: "RUNNING", connectivity: "CONNECTED", healthStatus: "HEALTHY",
+    enableExecuteCommand: false, availabilityZone: "us-east-1a", version: 4,
+    attachments: [{ id: attachmentId, type: "ElasticNetworkInterface", status: "ATTACHED", details: [
+      { name: "subnetId", value: bindings.subnets[0] }, { name: "networkInterfaceId", value: eniId },
+      { name: "macAddress", value: macAddress }, { name: "privateDnsName", value: privateDns },
+      { name: "privateIPv4Address", value: privateIp },
+    ] }],
+    containers: [{
+      containerArn: `arn:aws:ecs:us-east-1:111122223333:container/cairo-staging-fixture/${runningTaskId}/fixture`,
+      taskArn: runningTaskArn, name: "cairo-agent-guard", image: bindings.image, imageDigest: receipt.platformManifestDigest,
+      runtimeId: `${runningTaskId}-1234567890`, lastStatus: "RUNNING", healthStatus: "HEALTHY", networkBindings: [],
+      networkInterfaces: [{ attachmentId, privateIpv4Address: privateIp }], cpu: "0",
+    }],
+    overrides: { containerOverrides: [{ name: "cairo-agent-guard" }], inferenceAcceleratorOverrides: [] },
+  };
+  const eni = {
+    NetworkInterfaceId: eniId, InterfaceType: "interface", Status: "in-use", OwnerId: bindings.account,
+    RequesterManaged: true, RequesterId: "fixture-requester", SubnetId: bindings.subnets[0], VpcId: "vpc-0123456789abcdef0",
+    AvailabilityZone: "us-east-1a", Description: `arn:aws:ecs:us-east-1:111122223333:attachment/${attachmentId}`,
+    Attachment: { AttachmentId: "eni-attach-0123456789abcdef0", DeviceIndex: 1, Status: "attached" },
+    Groups: [{ GroupId: bindings.securityGroups[0], GroupName: "cairo-task-fixture" }],
+    MacAddress: macAddress, PrivateDnsName: privateDns, PrivateIpAddress: privateIp,
+    PrivateIpAddresses: [{ Primary: true, PrivateDnsName: privateDns, PrivateIpAddress: privateIp }],
+    Ipv6Addresses: [], SourceDestCheck: true, TagSet: [],
+  };
+  return { tasks: { tasks: [task], failures: [] }, interfaces: { NetworkInterfaces: [eni] }, task, eni };
+}
+
+const verifyEvidence = (evidence, approvedTask = runningTaskArn) => verifyRunningTask(receipt, bindings, taskArn,
+  registeredTask(bindings), approvedTask, evidence.tasks, evidence.interfaces);
+
+test("verifies historical running task evidence and accepts provider no-op override shapes", () => {
+  for (const overrides of [undefined, {}, { containerOverrides: [] }, { containerOverrides: [{ name: "cairo-agent-guard",
+    command: [], environment: [], environmentFiles: [], resourceRequirements: [] }], inferenceAcceleratorOverrides: [] }]) {
+    const evidence = runningEvidence();
+    if (overrides === undefined) delete evidence.task.overrides;
+    else evidence.task.overrides = overrides;
+    const result = verifyEvidence(evidence);
+    assert.equal(result.taskArn, runningTaskArn);
+    assert.equal(result.taskDefinitionArn, taskArn);
+    assert.equal(result.container.imageDigest, receipt.platformManifestDigest);
+    assert.deepEqual(result.network.securityGroups, bindings.securityGroups);
+    assert.equal(result.deploymentAuthorized, false);
+    assert.equal(result.customerIntakeAuthorized, false);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp([eniId, privateIp, privateDns, macAddress, attachmentId].join("|")));
+  }
+});
+
+test("refuses mismatched, overridden, exposed or misattached running task evidence", () => {
+  const otherGroup = "sg-11111111111111111";
+  for (const [edit, failure] of [
+    [({ task }) => { task.containers[0].imageDigest = "sha256:" + "e".repeat(64); }, /sole declared running/],
+    [({ task }) => { task.containers[0].image = bindings.image.replace(/@.*$/, ":latest"); }, /sole declared running/],
+    [({ task }) => { task.containers.push({ ...task.containers[0], name: "fixture-sidecar" }); }, /sole declared running/],
+    [({ task }) => { task.containers[0].healthStatus = "UNKNOWN"; }, /sole declared running/],
+    [({ task }) => { task.overrides.cpu = "1024"; }, /runtime overrides/],
+    [({ task }) => { task.overrides.taskRoleArn = bindings.executionRoleArn; }, /runtime overrides/],
+    [({ task }) => { task.overrides.containerOverrides[0].command = ["/bin/sh"]; }, /runtime overrides/],
+    [({ task }) => { task.overrides.containerOverrides[0].environment = [{ name: "X", value: "1" }]; }, /runtime overrides/],
+    [({ task }) => { task.overrides.containerOverrides[0].name = "fixture-sidecar"; }, /runtime overrides/],
+    [({ task }) => { task.overrides.containerOverrides.push({ name: "fixture-sidecar" }); }, /runtime overrides/],
+    [({ task }) => { task.enableExecuteCommand = true; }, /exec disabled/],
+    [({ task }) => { task.capacityProviderName = "FARGATE_SPOT"; }, /exec disabled/],
+    [({ task }) => { delete task.enableExecuteCommand; }, /exec disabled/],
+    [({ task }) => { task.healthStatus = "UNHEALTHY"; }, /exec disabled/],
+    [({ task }) => { task.desiredStatus = "STOPPED"; }, /exec disabled/],
+    [({ task }) => { task.platformVersion = "1.3.0"; }, /platform version/],
+    [({ task }) => { task.platformVersion = "1.10.0"; }, /platform version/],
+    [({ task }) => { task.platformVersion = "LATEST"; }, /platform version/],
+    [({ task }) => { task.taskDefinitionArn = taskArn.replace(/:7$/, ":8"); }, /approved task, cluster and revision/],
+    [({ task }) => { task.clusterArn = bindings.clusterArn + "-other"; }, /approved task, cluster and revision/],
+    [({ tasks }) => { tasks.failures.push({ arn: runningTaskArn, reason: "MISSING" }); }, /exactly one task/],
+    [({ tasks, task }) => { tasks.tasks.push(task); }, /exactly one task/],
+    [({ task }) => { task.attachments[0].status = "DELETED"; }, /one attached task network interface/],
+    [({ task }) => { task.attachments[0].details.push({ name: "subnetId", value: bindings.subnets[0] }); }, /attachment details/],
+    [({ task }) => { task.attachments[0].details.push({ name: "ipv6Address", value: "2001:db8::1" }); }, /unattested IPv6/],
+    [({ eni }) => { eni.NetworkInterfaceId = "eni-1111111111111111a"; }, /expected in-use task network interface/],
+    [({ eni }) => { eni.OwnerId = "999900001111"; }, /expected in-use task network interface/],
+    [({ eni }) => { eni.AvailabilityZone = "us-east-1b"; }, /expected in-use task network interface/],
+    [({ task, eni }) => {
+      task.attachments[0].details[0].value = eni.SubnetId = "subnet-1111111111111111a";
+    }, /approved subnets/],
+    [({ eni }) => { eni.SubnetId = "subnet-1111111111111111a"; }, /expected in-use task network interface/],
+    [({ eni }) => { eni.Groups = [{ GroupId: otherGroup }]; }, /approved security groups/],
+    [({ eni }) => { eni.Groups.push({ GroupId: otherGroup }); }, /approved security groups/],
+    [({ eni }) => { eni.Association = { PublicIp: "203.0.113.10", IpOwnerId: "amazon" }; }, /public address association/],
+    [({ eni }) => { eni.PrivateIpAddresses[0].Association = { PublicIp: "203.0.113.10" }; }, /public address association/],
+    [({ eni }) => { eni.Ipv6Addresses = [{ Ipv6Address: "2001:db8::1" }]; }, /unattested IPv6/],
+    [({ eni }) => { eni.PrivateIpAddress = "10.0.1.26"; }, /private IPv4 evidence/],
+    [({ eni }) => { eni.Ipv4Prefixes = [{ Ipv4Prefix: "10.0.2.0/28" }]; }, /private IPv4 evidence/],
+  ]) {
+    const evidence = runningEvidence();
+    edit(evidence);
+    assert.throws(() => verifyEvidence(evidence), failure);
+  }
+  assert.throws(() => verifyEvidence(runningEvidence(), runningTaskArn.replace(runningTaskId, "f".repeat(32))),
+    /approved task, cluster and revision/);
+  assert.throws(() => verifyEvidence(runningEvidence(), runningTaskArn.replace(bindings.account, "999900001111")),
+    /approved full ECS task ARN/);
+  const mismatchedDefinition = registeredTask(bindings);
+  mismatchedDefinition.taskDefinition.containerDefinitions[0].image = bindings.image.replace(/d{64}$/, "e".repeat(64));
+  const evidence = runningEvidence();
+  assert.throws(() => verifyRunningTask(receipt, bindings, taskArn, mismatchedDefinition, runningTaskArn,
+    evidence.tasks, evidence.interfaces), /Registered container settings/);
+});
+
+test("running task CLI verifies five pinned files before parsing and refuses tampering", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cairo-running-task-"));
+  const names = ["receipt.json", "bindings.json", "task-definition.json", "tasks.json", "interfaces.json"];
+  const files = names.map(name => join(dir, name));
+  const script = fileURLToPath(new URL("./verify-running-task.mjs", import.meta.url));
+  const evidence = runningEvidence();
+  const bodies = [receipt, bindings, registeredTask(bindings), evidence.tasks, evidence.interfaces].map(body => JSON.stringify(body));
+  const pins = bodies.map(body => createHash("sha256").update(body).digest("hex"));
+  const written = [];
+  const run = (paths = files) => spawnSync(process.execPath, [script, paths[0], pins[0], paths[1], pins[1], taskArn,
+    paths[2], pins[2], runningTaskArn, paths[3], pins[3], paths[4], pins[4]], { encoding: "utf8" });
+  try {
+    for (const [index, body] of bodies.entries()) {
+      writeFileSync(files[index], body);
+      written.push(files[index]);
+    }
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    const verified = JSON.parse(result.stdout);
+    assert.deepEqual(Object.values(verified.inputSha256), pins);
+    assert.equal(verified.deploymentAuthorized, false);
+    assert.equal(verified.customerIntakeAuthorized, false);
+    assert.doesNotMatch(result.stdout, new RegExp([eniId, privateIp, privateDns, macAddress].join("|")));
+    for (const index of bodies.keys()) {
+      writeFileSync(files[index], bodies[index] + "\n");
+      const altered = run();
+      assert.equal(altered.status, 1);
+      assert.equal(altered.stdout, "");
+      assert.match(altered.stderr, /digest differs from the independent/);
+      writeFileSync(files[index], bodies[index]);
+    }
+    const directory = run([dir, ...files.slice(1)]);
+    assert.equal(directory.status, 1);
+    assert.equal(directory.stdout, "");
+    assert.match(directory.stderr, /Expected a bounded regular local JSON file\./);
+    assert.doesNotMatch(directory.stderr, /cairo-running-task-/);
   } finally {
     for (const file of written) unlinkSync(file);
     rmdirSync(dir);
