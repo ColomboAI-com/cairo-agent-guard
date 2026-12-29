@@ -8,6 +8,7 @@ const region = "us-east-1";
 const vpcId = "vpc-0123456789abcdef0";
 const subnetId = "subnet-0123456789abcdef0";
 const groupId = "sg-0123456789abcdef0";
+const dbGroupId = "sg-22222222222222222";
 const repository = "cairo/agent-guard";
 const manifestMediaType = "application/vnd.oci.image.manifest.v1+json";
 const imageManifest = JSON.stringify({ mediaType: manifestMediaType, schemaVersion: 2, layers: [] });
@@ -26,6 +27,21 @@ const database = { host: "cairo-fixture.example.us-east-1.rds.amazonaws.com", na
   caPemSecretArn: `arn:aws:secretsmanager:${region}:${account}:secret:fixture-ca-4d5e6f`,
 };
 const id = "cairo-fixture";
+
+function databaseFixture() {
+  const readback = fixture();
+  const dbBindings = { ...bindings, database: { ...database, securityGroups: [dbGroupId] } };
+  const groups = readback.replies["ec2 describe-security-groups"].SecurityGroups;
+  const [task] = groups;
+  const rule = group => ({ IpProtocol: "tcp", FromPort: 5432, ToPort: 5432,
+    UserIdGroupPairs: [{ GroupId: group }] });
+  task.IpPermissionsEgress = [rule(dbGroupId)];
+  const target = { GroupId: dbGroupId, VpcId: vpcId, OwnerId: account, IpPermissions: [rule(groupId)] };
+  groups.push(target);
+  const [instance] = readback.replies["rds describe-db-instances"].DBInstances;
+  instance.VpcSecurityGroups = [{ VpcSecurityGroupId: dbGroupId, Status: "active" }];
+  return { ...readback, dbBindings, task, target, instance };
+}
 
 function fixture() {
   const calls = [];
@@ -161,14 +177,18 @@ test("matches only the reviewed task ingress sources on the staging application 
     /distinct from the task security groups/);
 });
 
-test("only observes private database instance metadata and the two approved secret references", () => {
-  const privateBindings = { ...bindings, database };
-  const { aws, calls, replies, secret } = fixture();
+test("observes exact private database groups and only reads approved secret metadata", () => {
+  const { dbBindings: privateBindings, aws, calls, replies, secret } = databaseFixture();
   assert.throws(() => observeStagingBindings(receipt, privateBindings, aws), /RDS instance identifier/);
   assert.equal(calls.length, 0);
   const result = observeStagingBindings(receipt, privateBindings, aws, id);
   assert.deepEqual(result.database, { instanceId: id, endpoint: database.host,
-    secrets: [database.passwordSecretArn, database.caPemSecretArn] });
+    secrets: [database.passwordSecretArn, database.caPemSecretArn],
+    securityGroupEvidence: { protocol: "tcp", port: 5432,
+      groupPaths: [{ taskSecurityGroup: groupId, databaseSecurityGroup: dbGroupId }] } });
+  assert.deepEqual(calls.find(call => call[1] === "describe-security-groups"),
+    ["ec2", "describe-security-groups", "--group-ids", groupId, dbGroupId]);
+  assert.equal(result.deploymentAuthorized, false);
   assert.deepEqual(calls.slice(-3), [
     ["rds", "describe-db-instances", "--db-instance-identifier", id],
     ["secretsmanager", "describe-secret", "--secret-id", database.passwordSecretArn],
@@ -178,4 +198,34 @@ test("only observes private database instance metadata and the two approved secr
   assert.throws(() => observeStagingBindings(receipt, privateBindings, aws, id), /one current version/);
   replies["rds describe-db-instances"].DBInstances[0].PubliclyAccessible = true;
   assert.throws(() => observeStagingBindings(receipt, privateBindings, aws, id), /private PostgreSQL instance/);
+});
+
+test("refuses intake observation without approved attachments and a matching group pair", () => {
+  const unreviewed = fixture();
+  assert.throws(() => observeStagingBindings(receipt, { ...bindings, database }, unreviewed.aws, id), /approved RDS security groups/);
+  assert.throws(() => observeStagingBindings(receipt, { ...bindings, database: { ...database, securityGroups: [groupId] } },
+    unreviewed.aws, id), /must be distinct/);
+  assert.equal(unreviewed.calls.length, 0);
+
+  for (const [mutate, expected] of [
+    [f => { f.instance.VpcSecurityGroups[0].VpcSecurityGroupId = "sg-33333333333333333"; }, /unexpected RDS security group attachments/],
+    [f => { f.instance.VpcSecurityGroups[0].Status = "inactive"; }, /active database security group attachments/],
+    [f => { f.target.OwnerId = "000000000000"; }, /groups must be in the subnet VPC/],
+    [f => { f.task.IpPermissionsEgress = [{ IpProtocol: "-1", IpRanges: [{ CidrIp: "0.0.0.0/0" }] }]; }, /task egress and matching/],
+    [f => { f.target.IpPermissions[0].ToPort = 5433; }, /task egress and matching/],
+    [f => { f.target.IpPermissions[0].UserIdGroupPairs[0].GroupId = "sg-33333333333333333"; }, /task egress and matching/],
+    [f => { f.task.IpPermissionsEgress[0].UserIdGroupPairs[0].UserId = "000000000000"; }, /task egress and matching/],
+    [f => {
+      const differentDbGroup = "sg-33333333333333333";
+      f.dbBindings.database.securityGroups.push(differentDbGroup);
+      f.instance.VpcSecurityGroups.push({ VpcSecurityGroupId: differentDbGroup, Status: "active" });
+      f.replies["ec2 describe-security-groups"].SecurityGroups.push({ ...f.target, GroupId: differentDbGroup });
+      f.target.IpPermissions = [];
+    }, /task egress and matching/],
+  ]) {
+    const fixture = databaseFixture();
+    mutate(fixture);
+    assert.throws(() => observeStagingBindings(receipt, fixture.dbBindings, fixture.aws, id), expected);
+    assert.equal(fixture.calls.some(call => call[0] === "secretsmanager"), false);
+  }
 });

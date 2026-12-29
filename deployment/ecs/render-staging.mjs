@@ -90,9 +90,13 @@ export function renderStaging(receipt, bindings) {
   };
 
   if (database !== undefined) {
-    const { host, name, user, passwordSecretArn, caPemSecretArn } = object(
-      database, ["host", "name", "user", "passwordSecretArn", "caPemSecretArn"], "staging database",
+    const { host, name, user, passwordSecretArn, caPemSecretArn, securityGroups: databaseGroups } = object(
+      database, ["host", "name", "user", "passwordSecretArn", "caPemSecretArn", "securityGroups"], "staging database",
     );
+    if (databaseGroups !== undefined && placement(databaseGroups, securityGroupPattern, Infinity, "database security group")
+      .some(group => privatePlacement.securityGroups.includes(group) || ingressSourceSecurityGroups.includes(group))) {
+      throw new Error("Database security groups must be distinct from the task and staging ingress groups.");
+    }
     if (typeof host !== "string" || !host.endsWith(`.${region}.rds.amazonaws.com`)
         || !/^[a-z0-9]+(?:[.-][a-z0-9]+)+$/.test(host)) throw new Error("Invalid regional RDS endpoint.");
     requireMatch(name, /^[A-Za-z_][A-Za-z0-9_]{0,62}$/, "database name");
